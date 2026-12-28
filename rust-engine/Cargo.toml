@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/promirror-ipc",
+    "crates/promirror-airplay",
     "crates/promirror-airplay-bridge",
     "crates/promirror-probe",
     "crates/promirror-media",
@@ -12,6 +13,7 @@ members = [
 ]
 default-members = [
     "crates/promirror-ipc",
+    "crates/promirror-airplay",
     "crates/promirror-probe",
     "crates/promirror-media",
     "crates/promirror-vcam",
@@ -21,7 +23,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 license = "Proprietary"
 
