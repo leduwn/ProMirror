@@ -13,10 +13,15 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
+use winit::event_loop::EventLoopProxy;
+
+use crate::decode_pool::AppWakeEvent;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    Exited,
     Ready {
         airplay: bool,
         usb: bool,
@@ -79,6 +84,8 @@ impl BridgeClient {
         airplay_name: &str,
         quality: i32,
         enable_airplay: bool,
+        enable_usb: bool,
+        proxy: EventLoopProxy<AppWakeEvent>,
     ) -> Result<Self, String> {
         let bridge_exe = resolve_bridge_exe()?;
         let native_dir = resolve_native_dir(&bridge_exe);
@@ -100,6 +107,9 @@ impl BridgeClient {
             .creation_flags(CREATE_NO_WINDOW);
         if !enable_airplay {
             cmd.arg("--no-airplay");
+        }
+        if !enable_usb {
+            cmd.arg("--no-usb");
         }
 
         let mut child = cmd
@@ -133,11 +143,14 @@ impl BridgeClient {
                 .name("bridge-stdout".into())
                 .spawn(move || {
                     let reader = BufReader::new(out);
-                    for line in reader.lines().flatten() {
+                    for line in reader.lines().map_while(Result::ok) {
                         if let Some(ev) = parse_event_line(&line) {
-                            let _ = tx.send(ev);
+                            if tx.send(ev).is_err() { return }
+                            let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
                         }
                     }
+                    let _ = tx.send(BridgeEvent::Exited);
+                    let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
                 });
         }
 

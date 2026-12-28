@@ -14,6 +14,7 @@ mod bridge_client;
 mod config;
 mod decode_pool;
 mod egui_d3d11;
+mod native_usb;
 mod ui;
 
 use std::collections::{HashMap, VecDeque};
@@ -73,8 +74,9 @@ use crate::bridge_client::{
     register_vcam_4slots_admin, run_wxusb_driver_installer, BridgeClient, BridgeEvent,
 };
 use crate::config::AppConfig;
-use crate::decode_pool::{AppWakeEvent, DecodedFrameEvent, VideoDecodePool};
+use crate::decode_pool::{AppWakeEvent, VideoDecodePool};
 use crate::egui_d3d11::{EguiD3d11Renderer, VideoSurfaceTarget, VIDEO_TEXTURE_ID};
+use crate::native_usb::NativeUsbHost;
 use crate::ui::{
     bezel_inner_ratios, compute_mirror_layout, configure_light_theme, render_ui, AppState,
     DeviceBezel, ScreenPage, UiActions, UsbGuideStage, CARD_SHADOW_PAD, TOOLBAR_LANDSCAPE_OPEN_H,
@@ -215,29 +217,29 @@ impl SwapChainWrap {
     fn resize(&mut self, ctx: &D3d11Context, w: u32, h: u32) {
         let w = w.max(64);
         let h = h.max(64);
-        if w == self.w && h == self.h {
+        let size_changed = w != self.w || h != self.h;
+        if !size_changed && self.rtv.is_some() {
             return;
         }
         unsafe {
-            self.rtv = None;
-            ctx.context.OMSetRenderTargets(None, None);
-            if self
-                .sc
-                .ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
-                .is_ok()
-            {
-                if let Ok(back) = self.sc.GetBuffer::<ID3D11Texture2D>(0) {
-                    let mut rtv = None;
-                    if ctx
-                        .device
-                        .CreateRenderTargetView(&back, None, Some(&mut rtv))
-                        .is_ok()
-                    {
-                        self.rtv = rtv;
+            if size_changed {
+                self.rtv = None;
+                ctx.context.OMSetRenderTargets(None, None);
+                match self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) {
+                    Ok(()) => {
                         self.w = w;
                         self.h = h;
                     }
+                    Err(error) => tracing::debug!(%error, width = w, height = h, "video swap chain resize failed"),
                 }
+            }
+            // A failed ResizeBuffers can leave the old back buffer usable. Reacquire its view
+            // so a resize back to the previous dimensions can still present video.
+            let target = self.sc.GetBuffer::<ID3D11Texture2D>(0).and_then(|back| {
+                ctx.device.CreateRenderTargetView(&back, None, Some(&mut self.rtv))
+            });
+            if let Err(error) = target {
+                tracing::debug!(%error, "video swap chain render target unavailable");
             }
         }
     }
@@ -278,7 +280,7 @@ struct MirrorWindowSlot {
     vcam_exporter: Option<GpuVcamExporter>,
     vcam_writer: Option<VcamShmWriter>,
     vcam_session: Option<VirtualCameraSession>,
-    vcam_registered_size: Option<(u32, u32)>,
+    vcam_native_size: Option<(u32, u32)>,
     vcam_buf: Vec<u8>,
 
     video_target: Option<VideoSurfaceTarget>,
@@ -294,9 +296,14 @@ struct MirrorWindowSlot {
     last_stat_tick: Instant,
     rx_frames: u64,
     out_frames: u64,
+    dropped_frames: u64,
+    late_presents: u64,
+    last_present_at: Option<Instant>,
+    pending_present_qpc: Option<(i64, i64)>,
     dec_ms_sum: f64,
     gpu_ms_sum: f64,
     e2e_ms_sum: f64,
+    capture_to_decode_ms_sum: f64,
 }
 
 impl MirrorWindowSlot {
@@ -356,7 +363,7 @@ impl MirrorWindowSlot {
             vcam_exporter: None,
             vcam_writer: None,
             vcam_session: None,
-            vcam_registered_size: None,
+            vcam_native_size: None,
             vcam_buf: Vec::new(),
             video_target: None,
             last_prepared: None,
@@ -370,9 +377,14 @@ impl MirrorWindowSlot {
             last_stat_tick: Instant::now(),
             rx_frames: 0,
             out_frames: 0,
+            dropped_frames: 0,
+            late_presents: 0,
+            last_present_at: None,
+            pending_present_qpc: None,
             dec_ms_sum: 0.0,
             gpu_ms_sum: 0.0,
             e2e_ms_sum: 0.0,
+            capture_to_decode_ms_sum: 0.0,
         })
     }
 
@@ -556,29 +568,44 @@ impl MirrorWindowSlot {
         }
         if let Some(rtv) = out.swapchain.rtv.as_ref() {
             let cur_rot = self.state.total_rotation();
-            let _ = self.processor.render_prepared_to_rtv(
+            if self.processor.render_prepared_to_rtv(
                 prepared,
                 rtv,
                 out.swapchain.w,
                 out.swapchain.h,
                 cur_rot,
                 self.full_range,
-            );
-            unsafe {
-                let _ = out.swapchain.sc.Present(0, DXGI_PRESENT(0));
+            ).is_err() {
+                return false;
             }
-            return true;
+            let result = unsafe { out.swapchain.sc.Present(0, DXGI_PRESENT(0)) };
+            if result == windows::Win32::Foundation::S_OK {
+                self.record_video_present();
+                return true;
+            }
+            tracing::debug!(?result, "video Present did not submit a frame");
         }
         false
     }
 
-    /// Keeps Windows 11 FrameServer Virtual Camera modes locked to the phone's EXACT native
-    /// aspect ratio (zero 16:9 black bars!) across initial connect AND portrait<->landscape rotations.
+    fn record_video_present(&mut self) {
+        let Some((capture_qpc, decoded_qpc)) = self.pending_present_qpc.take() else { return };
+        let now = Instant::now();
+        if self.last_present_at.is_some_and(|last| now.duration_since(last) > Duration::from_millis(25)) {
+            self.late_presents += 1;
+        }
+        self.last_present_at = Some(now);
+        self.out_frames += 1;
+        self.e2e_ms_sum += qpc_delta_ms(capture_qpc, qpc_now());
+        self.capture_to_decode_ms_sum += qpc_delta_ms(capture_qpc, decoded_qpc);
+    }
+
+    /// Advertise the current native size without disrupting a camera consumer's negotiated mode.
     fn sync_vcam_native_resolution(&mut self, nw: u32, nh: u32) {
         if let Some(writer) = self.vcam_writer.as_ref() {
             writer.set_native_size(nw, nh);
         }
-        let need_reregister = match self.vcam_registered_size {
+        let size_changed = match self.vcam_native_size {
             None => true,
             Some((rw, rh)) => {
                 let old_ar = (rw as f32) / (rh.max(1) as f32);
@@ -588,29 +615,20 @@ impl MirrorWindowSlot {
                     || rh.abs_diff(nh) > 16
             }
         };
-        if need_reregister {
+        if size_changed {
             let _ = std::fs::write(
                 vcam_last_device_size_path(self.vcam_slot),
                 format!("{nw}x{nh}"),
             );
-            self.vcam_registered_size = Some((nw, nh));
-            if self.vcam_session.is_some() {
-                // Restart VirtualCameraSession so FrameServer re-enumerates IMFStreamDescriptor
-                // with exact native-aspect modes (e.g. 2560x1184 / 1920x888 / 1280x592)!
-                self.vcam_session = None;
-                if let Ok(s) = VirtualCameraSession::start_slot(self.vcam_slot) {
-                    self.vcam_session = Some(s);
-                    self.state.vcam_active = true;
-                } else {
-                    self.state.vcam_active = false;
-                }
-            }
+            self.vcam_native_size = Some((nw, nh));
         }
     }
 
     fn release_media(&mut self) {
         self.destroy_output_window();
         self.last_prepared = None;
+        self.pending_present_qpc = None;
+        self.last_present_at = None;
         self.video_target = None;
         self.egui_renderer.set_user_texture(VIDEO_TEXTURE_ID, None);
         self.assets.release_bezel();
@@ -626,6 +644,7 @@ impl MirrorWindowSlot {
         if self.vcam_exporter.is_none() {
             if let Ok(mut exp) = GpuVcamExporter::new(d3d.device.clone(), d3d.context.clone()) {
                 exp.set_color_grading(cg);
+                exp.set_nonblocking_readback();
                 self.vcam_exporter = Some(exp);
             }
         } else if let Some(exp) = self.vcam_exporter.as_mut() {
@@ -641,7 +660,7 @@ impl MirrorWindowSlot {
                         vcam_last_device_size_path(self.vcam_slot),
                         format!("{fw}x{fh}"),
                     );
-                    self.vcam_registered_size = Some((fw, fh));
+                    self.vcam_native_size = Some((fw, fh));
                 }
             }
             match VirtualCameraSession::start_slot(self.vcam_slot) {
@@ -665,7 +684,7 @@ impl MirrorWindowSlot {
         self.vcam_writer = None;
         self.vcam_session = None;
         self.vcam_exporter = None;
-        self.vcam_registered_size = None;
+        self.vcam_native_size = None;
         self.vcam_buf.clear();
         self.vcam_buf.shrink_to_fit();
         self.state.vcam_active = false;
@@ -747,16 +766,18 @@ struct ProMirrorApp {
     d3d: Option<D3d11Context>,
     decode_pool: Option<VideoDecodePool>,
 
-    // Shared IPC + Audio + 32-bit iOS AirPlay/USB Bridge
+    // Shared IPC + Audio + 32-bit iOS AirPlay Bridge + Pure-Rust 64-bit Native USB Host
     _ctrl_shm: Option<SharedControlBlock>,
     audio_ctrl: Arc<AudioControl>,
     audio_engine: Option<WasapiAudioEngine>,
     bridge: Option<BridgeClient>,
+    native_usb: Option<NativeUsbHost>,
 
     // Pending device metadata (NO ghost black windows created before first real decoded frame!)
     pending_airplay: VecDeque<PendingAirplayMeta>,
     pending_usb: Option<PendingUsbMeta>,
     stream_via_usb: HashMap<u32, bool>,
+    stream_rotations: HashMap<u32, i32>,
 
     // Driver / VCam registration background receivers
     driver_install_rx: Option<std::sync::mpsc::Receiver<Result<u32, String>>>,
@@ -767,6 +788,7 @@ struct ProMirrorApp {
 
     start_time: Instant,
     last_housekeeping: Instant,
+    video_deadline: Option<Instant>,
     _mmcss: MmcssGuard,
 }
 
@@ -786,9 +808,11 @@ impl ProMirrorApp {
             audio_ctrl,
             audio_engine: None,
             bridge: None,
+            native_usb: None,
             pending_airplay: VecDeque::new(),
             pending_usb: None,
             stream_via_usb: HashMap::new(),
+            stream_rotations: HashMap::new(),
             driver_install_rx: None,
             vcam_register_rx: None,
             auto_driver_attempted: false,
@@ -796,6 +820,7 @@ impl ProMirrorApp {
             last_driver_poll: Instant::now(),
             start_time: Instant::now(),
             last_housekeeping: Instant::now(),
+            video_deadline: None,
             _mmcss: MmcssGuard::enter("Games"),
         }
     }
@@ -840,12 +865,26 @@ impl ProMirrorApp {
         };
         let audio_engine = WasapiAudioEngine::start(&self.session, dev_query, self.audio_ctrl.clone());
 
-        // Spawn 32-bit headless iOS AirPlay + iOS USB bridge
+        let use_native_usb = std::env::var("PROMIRROR_LEGACY_USB").as_deref() != Ok("1");
+        let native_usb = if use_native_usb {
+            primary.state.usb_service_ok = true;
+            Some(NativeUsbHost::start(
+                decode_pool.direct_spawner(),
+                self.audio_ctrl.clone(),
+                self.proxy.clone(),
+            ))
+        } else {
+            None
+        };
+
+        // Spawn 32-bit headless iOS AirPlay bridge (with `--no-usb` when Pure-Rust 64-bit USB is active)
         let bridge = BridgeClient::spawn(
             &self.session,
             &cfg.airplay_name,
             cfg.airplay_resolution,
             cfg.airplay_enabled,
+            !use_native_usb,
+            self.proxy.clone(),
         )
         .ok();
         if bridge.is_none() {
@@ -859,6 +898,7 @@ impl ProMirrorApp {
         self._ctrl_shm = Some(ctrl_shm);
         self.audio_engine = Some(audio_engine);
         self.bridge = bridge;
+        self.native_usb = native_usb;
 
         if want_vcam {
             self.set_vcam_enabled(true);
@@ -972,6 +1012,8 @@ impl ProMirrorApp {
         }
 
         let via_usb = self.stream_via_usb.get(&stream_id).copied().unwrap_or(false);
+        // The USB bridge can announce rotation before the first decoded surface arrives.
+        let rotation = self.stream_rotations.get(&stream_id).copied().unwrap_or(0);
 
         // Reuse any mirroring slot that temporarily lost its decoder (e.g. AirPlay rotation)
         if let Some(i) = self
@@ -979,9 +1021,13 @@ impl ProMirrorApp {
             .iter()
             .position(|s| s.state.mirroring && s.stream_id.is_none() && s.state.via_usb == via_usb)
         {
-            self.slots[i].stream_id = Some(stream_id);
-            self.slots[i].stream_closed_at = None;
-            return Some((i, false));
+            let slot = &mut self.slots[i];
+            slot.stream_id = Some(stream_id);
+            slot.stream_closed_at = None;
+            let rotation_changed = slot.state.stream_rotation != rotation;
+            slot.state.stream_rotation = rotation;
+            tracing::debug!(stream_id, rotation, via_usb, "replacement video stream bound");
+            return Some((i, rotation_changed));
         }
 
         // Reuse Primary Window if it is currently idle (Home/Guide -> hides Home automatically!)
@@ -1024,9 +1070,10 @@ impl ProMirrorApp {
         slot.state.page = ScreenPage::Mirroring;
         slot.state.mirror_settings_sub = None;
         slot.state.user_rotation = 0;
-        slot.state.stream_rotation = 0;
+        slot.state.stream_rotation = rotation;
         slot.state.video_w = w;
         slot.state.video_h = h;
+        tracing::debug!(stream_id, rotation, via_usb, w, h, "video stream bound");
 
         if via_usb {
             if let Some(meta) = self.pending_usb.take() {
@@ -1086,6 +1133,11 @@ impl ProMirrorApp {
         let mut pending = Vec::new();
         if let Some(bridge) = self.bridge.as_ref() {
             while let Ok(ev) = bridge.events.try_recv() {
+                pending.push(ev);
+            }
+        }
+        if let Some(usb) = self.native_usb.as_ref() {
+            while let Ok(ev) = usb.events.try_recv() {
                 pending.push(ev);
             }
         }
@@ -1221,7 +1273,9 @@ impl ProMirrorApp {
                 .unwrap_or(false);
         if poll_active && self.last_driver_poll.elapsed() >= Duration::from_secs(1) {
             self.last_driver_poll = Instant::now();
-            if let Some(b) = self.bridge.as_ref() {
+            if let Some(usb) = self.native_usb.as_ref() {
+                usb.check_driver();
+            } else if let Some(b) = self.bridge.as_ref() {
                 b.check_usb_driver();
             }
         }
@@ -1229,11 +1283,33 @@ impl ProMirrorApp {
         // 3. Process bridge JSON events (NEVER spawn blank ghost windows here!)
         for ev in pending {
             match ev {
+                BridgeEvent::Exited => {
+                    while let Some(idx) = self.slots.iter().position(|slot| slot.state.mirroring) {
+                        self.disconnect_slot_index(idx, false);
+                    }
+                    self.pending_airplay.clear();
+                    self.pending_usb = None;
+                    let streams = std::mem::take(&mut self.stream_via_usb);
+                    self.stream_rotations.clear();
+                    if let Some(pool) = &self.decode_pool {
+                        for id in streams.into_keys() {
+                            pool.close_stream(id);
+                        }
+                    }
+                    for slot in &mut self.slots {
+                        slot.state.bridge_ready = false;
+                        slot.state.airplay_ok = false;
+                        slot.state.usb_service_ok = false;
+                        slot.state.set_toast("Dịch vụ AirPlay và USB đã dừng");
+                        slot.needs_redraw = true;
+                    }
+                }
                 BridgeEvent::Ready { airplay, usb } => {
+                    let native_usb_ok = self.native_usb.is_some();
                     for s in &mut self.slots {
                         s.state.bridge_ready = true;
                         s.state.airplay_ok = airplay;
-                        s.state.usb_service_ok = usb;
+                        s.state.usb_service_ok = usb || native_usb_ok;
                         s.needs_redraw = true;
                     }
                 }
@@ -1309,9 +1385,13 @@ impl ProMirrorApp {
                 }
                 BridgeEvent::StreamClose { stream_id } => {
                     self.stream_via_usb.remove(&stream_id);
+                    self.stream_rotations.remove(&stream_id);
+                    if let Some(pool) = &self.decode_pool {
+                        pool.close_stream(stream_id);
+                    }
                     if let Some(idx) = self.slots.iter().position(|s| s.stream_id == Some(stream_id))
                     {
-                        if self.slots[idx].airplay_id.is_none() {
+                        if self.slots[idx].airplay_id.is_none() && !self.slots[idx].state.via_usb {
                             self.disconnect_slot_index(idx, false);
                             need_layout = true;
                         } else {
@@ -1322,14 +1402,18 @@ impl ProMirrorApp {
                     }
                 }
                 BridgeEvent::StreamRot { stream_id, rot } => {
-                    if let Some(slot) = self.slots.iter_mut().find(|s| s.stream_id == Some(stream_id))
-                    {
+                    if self.stream_via_usb.contains_key(&stream_id) {
                         let r = rot.rem_euclid(4);
-                        if slot.state.stream_rotation != r {
-                            slot.state.stream_rotation = r;
-                            slot.last_video_dirty = true;
-                            slot.needs_redraw = true;
-                            need_layout = true;
+                        self.stream_rotations.insert(stream_id, r);
+                        let slot = self.slots.iter_mut().find(|slot| slot.stream_id == Some(stream_id));
+                        tracing::debug!(stream_id, rotation = r, bound = slot.is_some(), "stream rotation received");
+                        if let Some(slot) = slot {
+                            if slot.state.stream_rotation != r {
+                                slot.state.stream_rotation = r;
+                                slot.last_video_dirty = true;
+                                slot.needs_redraw = true;
+                                need_layout = true;
+                            }
                         }
                     }
                 }
@@ -1481,29 +1565,16 @@ impl ProMirrorApp {
         }
     }
 
-    /// Drains ready GPU-decoded frames from the parallel worker pool (coalescing per `stream_id`
-    /// so we NEVER fall behind), updates ONLY the slots that received a new frame, and presents
-    /// directly onto each slot's dedicated Output window SwapChain at 60/120 FPS!
+    /// Presents ready frames and briefly spaces bursts that would otherwise arrive back-to-back.
     fn drain_decoded_frames(&mut self, event_loop: &ActiveEventLoop) {
-        let mut newest_by_stream: HashMap<u32, DecodedFrameEvent> = HashMap::new();
-        let mut counts_by_stream: HashMap<u32, (u64, f64)> = HashMap::new();
-
-        if let Some(pool) = self.decode_pool.as_ref() {
-            while let Ok(ev) = pool.frames_rx.try_recv() {
-                let c = counts_by_stream.entry(ev.stream_id).or_insert((0, 0.0));
-                c.0 += 1;
-                c.1 += ev.dec_ms;
-                newest_by_stream.insert(ev.stream_id, ev);
-            }
-        }
-
-        if newest_by_stream.is_empty() {
-            return;
-        }
-
+        let Some(pool) = &self.decode_pool else { return };
+        let (ready, deadline) = pool.take_ready(&self.stream_via_usb, Instant::now());
+        self.video_deadline = deadline;
         let mut need_layout = false;
 
-        for (sid, ev) in newest_by_stream {
+        for ready in ready {
+            let ev = ready.frame;
+            let sid = ev.stream_id;
             if ev.visible_w == 0 || ev.visible_h == 0 {
                 continue;
             }
@@ -1517,9 +1588,9 @@ impl ProMirrorApp {
             }
 
             let slot = &mut self.slots[idx];
-            let (rx_add, dec_add) = counts_by_stream.get(&sid).copied().unwrap_or((1, ev.dec_ms));
-            slot.rx_frames += rx_add;
-            slot.dec_ms_sum += dec_add;
+            slot.rx_frames += ready.received;
+            slot.dropped_frames += ready.dropped;
+            slot.dec_ms_sum += ready.decode_ms;
             slot.full_range = ev.full_range;
             slot.state.hw_decode = ev.hw_active;
 
@@ -1540,15 +1611,16 @@ impl ProMirrorApp {
 
             if !slot.state.paused {
                 let tg = Instant::now();
-                if let Ok(prepared) = slot.processor.prepare_surface(&ev.surface.0) {
+                if let Ok(prepared) = slot.processor.prepare_surface(&ev.surface) {
                     slot.last_prepared = Some(prepared);
+                    if slot.pending_present_qpc.replace((ev.capture_qpc, ev.decoded_qpc)).is_some() {
+                        slot.dropped_frames += 1;
+                    }
                     slot.last_video_dirty = true;
                     if !slot.state.using_output_window {
                         slot.needs_redraw = true;
                     }
-                    slot.out_frames += 1;
                     slot.gpu_ms_sum += tg.elapsed().as_secs_f64() * 1000.0;
-                    slot.e2e_ms_sum += qpc_delta_ms(ev.capture_qpc, qpc_now());
                 }
             }
         }
@@ -1699,11 +1771,26 @@ impl ProMirrorApp {
                 slot.state.dec_ms = (slot.dec_ms_sum / (slot.rx_frames.max(1) as f64)) as f32;
                 slot.state.gpu_ms = (slot.gpu_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
                 slot.state.e2e_ms = (slot.e2e_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
+                if slot.state.mirroring {
+                    let capture_to_decode_ms = slot.capture_to_decode_ms_sum / slot.out_frames.max(1) as f64;
+                    tracing::debug!(stream_id = ?slot.stream_id, usb = slot.state.via_usb,
+                        decoded_fps = slot.state.fps_rx, submitted_fps = slot.state.fps_out,
+                        dropped = slot.dropped_frames, gaps_over_25ms = slot.late_presents,
+                        capture_to_submit_ms = slot.state.e2e_ms, capture_to_decode_ms,
+                        decode_to_submit_ms = f64::from(slot.state.e2e_ms) - capture_to_decode_ms,
+                        "video statistics");
+                }
+                if let Some(writer) = slot.vcam_writer.as_ref() {
+                    writer.heartbeat();
+                }
                 slot.rx_frames = 0;
                 slot.out_frames = 0;
+                slot.dropped_frames = 0;
+                slot.late_presents = 0;
                 slot.dec_ms_sum = 0.0;
                 slot.gpu_ms_sum = 0.0;
                 slot.e2e_ms_sum = 0.0;
+                slot.capture_to_decode_ms_sum = 0.0;
                 slot.last_stat_tick = Instant::now();
                 if slot.state.toast_text.is_some()
                     || matches!(slot.state.page, ScreenPage::Settings(_))
@@ -1721,12 +1808,23 @@ impl ProMirrorApp {
         }
         let aid = self.slots[idx].airplay_id;
         let was_usb = self.slots[idx].state.via_usb;
+        if let Some(id) = self.slots[idx].stream_id {
+            self.stream_via_usb.remove(&id);
+            self.stream_rotations.remove(&id);
+            if let Some(pool) = &self.decode_pool {
+                pool.close_stream(id);
+            }
+        }
         if notify_bridge {
-            if let Some(b) = self.bridge.as_ref() {
+            if was_usb {
+                if let Some(usb) = self.native_usb.as_ref() {
+                    usb.disconnect();
+                } else if let Some(b) = self.bridge.as_ref() {
+                    b.restart_usb();
+                }
+            } else if let Some(b) = self.bridge.as_ref() {
                 if let Some(id) = aid {
                     b.disconnect_id(id);
-                } else if was_usb {
-                    b.restart_usb();
                 } else {
                     b.disconnect();
                 }
@@ -1877,8 +1975,9 @@ impl ProMirrorApp {
                     &primitives,
                     clear,
                 );
-                unsafe {
-                    let _ = slot.swapchain.sc.Present(0, DXGI_PRESENT(0));
+                let result = unsafe { slot.swapchain.sc.Present(0, DXGI_PRESENT(0)) };
+                if !slot.state.using_output_window && result == windows::Win32::Foundation::S_OK {
+                    slot.record_video_present();
                 }
             }
             // Keep Output window perfectly aligned with any Preview UI toggle (toolbar/simple/fullscreen)
@@ -1986,12 +2085,16 @@ impl ProMirrorApp {
             self.start_usb_driver_install();
         }
         if actions.check_usb_trust_now {
-            if let Some(b) = self.bridge.as_ref() {
+            if let Some(usb) = self.native_usb.as_ref() {
+                usb.check_driver();
+            } else if let Some(b) = self.bridge.as_ref() {
                 b.check_usb_driver();
             }
         }
         if actions.restart_usb_service {
-            if let Some(b) = self.bridge.as_ref() {
+            if let Some(usb) = self.native_usb.as_ref() {
+                usb.restart();
+            } else if let Some(b) = self.bridge.as_ref() {
                 b.restart_usb();
             }
             if let Some(primary) = self.slots.first_mut() {
@@ -2129,16 +2232,17 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
         if self.last_housekeeping.elapsed() >= Duration::from_millis(25) {
             self.last_housekeeping = Instant::now();
             self.poll_bridge_events();
-            self.drain_decoded_frames(event_loop);
             self.update_telemetry_and_timers();
         }
+        self.drain_decoded_frames(event_loop);
         for slot in &self.slots {
             if slot.needs_redraw {
                 slot.window.request_redraw();
             }
         }
+        let housekeeping = self.last_housekeeping + Duration::from_millis(25);
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(30),
+            self.video_deadline.map_or(housekeeping, |video| video.min(housekeeping)),
         ));
     }
 
@@ -2603,4 +2707,44 @@ fn main() {
     let proxy = event_loop.create_proxy();
     let mut app = ProMirrorApp::new(proxy);
     let _ = event_loop.run_app(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+
+    #[test]
+    fn blocked_resize_keeps_the_old_render_target_usable() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let ctx = D3d11Context::new().unwrap();
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!("ProMirror resize check"), WS_POPUP,
+                0, 0, 320, 240, None, None, None, None,
+            ).unwrap()
+        });
+        let mut swapchain = SwapChainWrap::create_hwnd_fallback(&ctx, window.0, 320, 240).unwrap();
+        // DXGI rejects ResizeBuffers while an external reference to a back buffer exists.
+        let held_buffer = unsafe { swapchain.sc.GetBuffer::<ID3D11Texture2D>(0).unwrap() };
+        swapchain.resize(&ctx, 640, 360);
+        assert_eq!((swapchain.w, swapchain.h), (320, 240));
+        assert!(swapchain.rtv.is_some());
+        swapchain.resize(&ctx, 320, 240);
+        assert!(swapchain.rtv.is_some());
+
+        drop(held_buffer);
+        swapchain.resize(&ctx, 640, 360);
+        assert_eq!((swapchain.w, swapchain.h), (640, 360));
+        assert!(swapchain.rtv.is_some());
+    }
 }

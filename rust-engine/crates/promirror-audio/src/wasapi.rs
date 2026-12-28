@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use promirror_ipc::protocol::{audio_event_name, audio_shm_name, KIND_PCM_AUDIO, MAGIC_AUDIO_RING};
@@ -54,6 +55,7 @@ pub struct AudioControl {
     pub muted: AtomicBool,
     pub stop: AtomicBool,
     pub telemetry: AudioTelemetry,
+    direct_queue: Mutex<VecDeque<(u32, u32, Vec<u8>)>>,
 }
 
 impl AudioControl {
@@ -63,7 +65,31 @@ impl AudioControl {
             muted: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             telemetry: AudioTelemetry::default(),
+            direct_queue: Mutex::new(VecDeque::with_capacity(32)),
         })
+    }
+
+    /// Push raw 16-bit interleaved LPCM directly from a native 64-bit receiver (e.g., `promirror-usb-ios`)
+    /// bypassing shared-memory IPC. Survives audio output device switches automatically.
+    pub fn push_direct_pcm(&self, sample_rate: u32, channels: u32, pcm: Vec<u8>) {
+        if pcm.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.direct_queue.lock() {
+            if q.len() >= 32 {
+                q.pop_front();
+                self.telemetry.overruns.fetch_add(1, Ordering::Relaxed);
+            }
+            q.push_back((sample_rate, channels, pcm));
+        }
+    }
+
+    fn drain_direct_pcm(&self, out: &mut Vec<(u32, u32, Vec<u8>)>) {
+        if let Ok(mut q) = self.direct_queue.lock() {
+            while let Some(item) = q.pop_front() {
+                out.push(item);
+            }
+        }
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -277,6 +303,7 @@ unsafe fn wasapi_session_loop(
     let mut resampler = AdaptiveResampler::new(28.0);
     let mut in_rate: u32 = 44100;
     let mut pkt_buf = Vec::with_capacity(16 * 1024);
+    let mut direct_batch: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(16);
     let mut mix_scratch: Vec<[f32; 2]> = Vec::with_capacity(buf_frames as usize);
 
     while !control.stop.load(Ordering::Acquire) {
@@ -307,6 +334,25 @@ unsafe fn wasapi_session_loop(
                     .fetch_add(1, Ordering::Relaxed);
                 control.telemetry.in_sample_rate.store(in_rate, Ordering::Relaxed);
             }
+        }
+
+        // Also drain zero-IPC direct PCM packets pushed by native 64-bit receivers (e.g., USB iOS).
+        direct_batch.clear();
+        control.drain_direct_pcm(&mut direct_batch);
+        for (rate, ch, bytes) in direct_batch.drain(..) {
+            let r = if rate >= 8000 { rate } else { 48000 };
+            if r != in_rate {
+                in_rate = r;
+                ring.clear();
+                resampler.reset();
+            }
+            let channels = if ch >= 1 { ch } else { 2 };
+            ring.push_i16_bytes(&bytes, channels);
+            control
+                .telemetry
+                .packets_received
+                .fetch_add(1, Ordering::Relaxed);
+            control.telemetry.in_sample_rate.store(in_rate, Ordering::Relaxed);
         }
 
         if wait != WAIT_OBJECT_0 {
