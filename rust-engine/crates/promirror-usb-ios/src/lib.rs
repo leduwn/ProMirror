@@ -6,6 +6,7 @@
 
 pub mod cm_types;
 pub mod fdsc;
+pub mod libusb0_transport;
 pub mod packets;
 pub mod sbuf;
 pub mod session;
