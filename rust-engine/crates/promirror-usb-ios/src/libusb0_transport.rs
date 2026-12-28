@@ -665,8 +665,7 @@ mod win_libusb0 {
                                 0,
                                 QT_ENABLE_TIMEOUT_MS as c_int,
                             );
-                            let rc_rst = (api.reset)(handle);
-                            eprintln!("[libusb0 dbg] usb_reset={rc_rst}");
+                            let _ = (api.reset)(handle);
                             (api.close)(handle);
                             std::thread::sleep(Duration::from_millis(1500));
                             return Self::activate_quicktime_config(dll_path, serial_filter);
@@ -808,7 +807,6 @@ mod win_libusb0 {
                             }
 
                             let active = api.get_active_config(handle);
-                            eprintln!("[libusb0 dbg] open_ready: active={active:?} qt_cfg={}", qt.config_value);
                             if active != Some(qt.config_value) {
                                 let rc = (api.set_configuration)(handle, qt.config_value as c_int);
                                 if rc < 0 {
@@ -921,17 +919,12 @@ mod win_libusb0 {
             mux.tcp_connect(LOCKDOWN_PORT)?;
             let info = mux.lockdown_authenticate(&pair)?;
 
-            // Match libwxaus.dll (FUN_10031520 + FUN_10034c10): keep ONLY Interface 1 claimed
-            // (do NOT call claim_interface(2) after claim_interface(1) on libusb0.sys!),
-            // just clear_halt on 0x86 & 0x05 and transfer directly like FUN_10034850!
+            // Match libwxaus.dll (FUN_10031520 + FUN_10034c10): keep ONLY Interface 1 claimed,
+            // then clear halt on 0x86 & 0x05 and transfer directly like FUN_10034850.
             unsafe {
-                let rc_ch_in = (self.api.clear_halt)(self.handle, self.ep_in as u32);
-                let rc_ch_out = (self.api.clear_halt)(self.handle, self.ep_out as u32);
+                let _ = (self.api.clear_halt)(self.handle, self.ep_in as u32);
+                let _ = (self.api.clear_halt)(self.handle, self.ep_out as u32);
                 self.interface_num = mux_if;
-                eprintln!(
-                    "[libusb0 dbg] after lockdown (kept IF {mux_if} claimed like libwxaus): clear_halt(0x{:02X})={} clear_halt(0x{:02X})={}",
-                    self.ep_in, rc_ch_in, self.ep_out, rc_ch_out
-                );
             }
             Ok(info)
         }

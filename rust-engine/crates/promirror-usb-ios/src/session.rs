@@ -184,6 +184,29 @@ impl<T: UsbTransport> CmioSession<T> {
         let hpd0 = build_asyn_hpd0();
         let _ = self.transport.bulk_write(&hpd0, self.config.io_timeout);
         let _ = self.transport.bulk_write(&hpd0, self.config.io_timeout);
+
+        // Drain & acknowledge the device's trailing SYNC/stop reply (up to 150 ms) so
+        // the Bulk IN FIFO is clean for immediate reconnect without unplugging the cable.
+        let drain_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < drain_deadline {
+            let n = match self
+                .transport
+                .bulk_read(&mut self.read_buf, Duration::from_millis(50))
+            {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            self.framer.push(&self.read_buf[..n]);
+            while let Ok(Some(raw)) = self.framer.next_packet() {
+                if let Ok(CmioPacket::Sync(sync)) = decode_packet(&raw) {
+                    let reply = build_reply_u32_zero(sync.correlation_id);
+                    let _ = self.transport.bulk_write(&reply, Duration::from_millis(100));
+                    if sync.sub_magic == fourcc::STOP {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -227,14 +250,19 @@ impl<T: UsbTransport> CmioSession<T> {
                 self.transport.bulk_write(&reply, timeout)?;
             }
             fourcc::CWPA => {
-                // Exact verified sequence from FUN_1002ad20 (lines 33280-33308):
-                // 1) hpd1 -> 2) rply(dev_clock + 1000) -> 3) hpd1 -> 4) hpa1(dev_clock)
-                let local_audio_ref = sync.clock_ref.wrapping_add(1000);
-                self.audio_clock = Some(CmioClock::new(local_audio_ref, sync.clock_ref));
+                // Exact verified layout from live capture & FUN_1002ad20 (lines 33258-33308):
+                // `sync.clock_ref` is 1; the 8-byte `device_audio_clock_ref` is `sync.body[0..8]`!
+                let dev_audio_ref = if sync.body.len() >= 8 {
+                    u64::from_le_bytes(sync.body[0..8].try_into().unwrap())
+                } else {
+                    sync.clock_ref
+                };
+                let local_audio_ref = dev_audio_ref.wrapping_add(1000);
+                self.audio_clock = Some(CmioClock::new(local_audio_ref, dev_audio_ref));
 
                 let hpd1 = build_asyn_hpd1(self.config.display_width, self.config.display_height);
                 let reply = build_reply_clock_ref(sync.correlation_id, local_audio_ref);
-                let hpa1 = build_asyn_hpa1(sync.clock_ref, self.config.audio_format);
+                let hpa1 = build_asyn_hpa1(dev_audio_ref, self.config.audio_format);
 
                 self.transport.bulk_write(&hpd1, timeout)?;
                 self.transport.bulk_write(&reply, timeout)?;
@@ -248,13 +276,19 @@ impl<T: UsbTransport> CmioSession<T> {
                 self.transport.bulk_write(&reply, timeout)?;
             }
             fourcc::CVRP => {
-                // Create Video Recording Pipeline: send initial `need`, then reply with clock+0x1000AF.
-                self.video_clock_ref = Some(sync.clock_ref);
-                let need = build_asyn_need(sync.clock_ref);
+                // Exact verified layout from live capture & FUN_1002ad20 (lines 33210-33227):
+                // `sync.clock_ref` is 1; the 8-byte `device_video_clock_ref` is `sync.body[0..8]`!
+                let dev_video_ref = if sync.body.len() >= 8 {
+                    u64::from_le_bytes(sync.body[0..8].try_into().unwrap())
+                } else {
+                    sync.clock_ref
+                };
+                self.video_clock_ref = Some(dev_video_ref);
+                let need = build_asyn_need(dev_video_ref);
                 self.transport.bulk_write(&need, timeout)?;
                 let reply = build_reply_clock_ref(
                     sync.correlation_id,
-                    sync.clock_ref.wrapping_add(0x10_00AF),
+                    dev_video_ref.wrapping_add(0x10_00AF),
                 );
                 self.transport.bulk_write(&reply, timeout)?;
             }

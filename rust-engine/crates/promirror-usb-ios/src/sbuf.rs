@@ -130,16 +130,28 @@ impl SampleBuffer {
                     }
                 }
                 fourcc::SATT => {
-                    // `satt` wraps a binary `dict` atom (FUN_100232f0 line 27978).
-                    if !atom_payload.is_empty() {
-                        if let Ok((dict, _)) = CmDict::decode(atom_payload) {
-                            if let Some(DictValue::Number(num)) = dict.get_idx(1) {
-                                if let Some(code) = num.as_i64() {
-                                    rotation = ScreenRotation::from_satt_code(code);
-                                }
-                            }
-                            attachments = Some(dict);
+                    // `satt` IS itself the dictionary container (FUN_100232f0 line 28044:
+                    // `FUN_10024b30(atom_full, len, 0x73617474)`), containing `keyv` entries directly.
+                    if let Ok((dict, _)) = CmDict::decode_with_magic(atom_full, fourcc::SATT) {
+                        // Verified from FUN_1002a7d0 (line 33046): entry at vector index 1 holds
+                        // the orientation/rotation code (0=0°, 4=90°, 3=180°, 7=270°).
+                        let rot_val = dict
+                            .entries
+                            .get(1)
+                            .and_then(|(_, v)| match v {
+                                DictValue::Number(n) => n.as_i64(),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                dict.get_idx(1).and_then(|v| match v {
+                                    DictValue::Number(n) => n.as_i64(),
+                                    _ => None,
+                                })
+                            });
+                        if let Some(code) = rot_val {
+                            rotation = ScreenRotation::from_satt_code(code);
                         }
+                        attachments = Some(dict);
                     }
                 }
                 fourcc::SARY | fourcc::FREE => {
@@ -208,8 +220,7 @@ impl SampleBuffer {
             write_atom(&mut body, fourcc::SDAT, &self.sample_data);
         }
         if let Some(att) = &self.attachments {
-            let dict_bytes = att.encode();
-            write_atom(&mut body, fourcc::SATT, &dict_bytes);
+            att.encode_with_magic(fourcc::SATT, &mut body);
         }
         write_atom(out, fourcc::SBUF, &body);
     }
@@ -303,7 +314,8 @@ mod tests {
         sdat.extend_from_slice(&idr);
 
         let mut satt = CmDict::new();
-        satt.push_idx(1, DictValue::Number(CmNumber::I32(4))); // 90 deg
+        satt.push_idx(0x0010, DictValue::Number(CmNumber::I32(1)));
+        satt.push_idx(0x0011, DictValue::Number(CmNumber::I32(4))); // entry[1] = 4 -> 90 deg
 
         let sbuf = SampleBuffer {
             output_presentation_ts: CmTime::valid_nanos(500_000_000),

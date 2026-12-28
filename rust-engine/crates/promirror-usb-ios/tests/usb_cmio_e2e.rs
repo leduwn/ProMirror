@@ -102,10 +102,10 @@ fn full_iphone_cmio_usb_handshake_video_audio_and_teardown() {
     let mut handshake = Vec::new();
     handshake.extend_from_slice(&PING_PACKET_BYTES);
     handshake.extend_from_slice(&make_sync_packet(0, fourcc::GO, 100, &[]));
-    handshake.extend_from_slice(&make_sync_packet(dev_audio_clk, fourcc::CWPA, 101, &[]));
+    handshake.extend_from_slice(&make_sync_packet(1, fourcc::CWPA, 101, &dev_audio_clk.to_le_bytes()));
     handshake.extend_from_slice(&make_sync_packet(dev_main_clk, fourcc::CLOK, 102, &[]));
     handshake.extend_from_slice(&make_sync_packet(dev_audio_clk, fourcc::AFMT, 103, &[]));
-    handshake.extend_from_slice(&make_sync_packet(dev_video_clk, fourcc::CVRP, 104, &[]));
+    handshake.extend_from_slice(&make_sync_packet(1, fourcc::CVRP, 104, &dev_video_clk.to_le_bytes()));
 
     // Fragment into awkward 13-byte USB chunks to verify streaming reassembly!
     session.transport_mut().push_fragmented(&handshake, 13);
@@ -321,10 +321,10 @@ fn host_graceful_stop_sends_hpa0_and_double_hpd0() {
     let mock = MockUsbTransport::new();
     let mut session = CmioSession::new(mock, CmioConfig::default());
 
-    // Register audio clock via cwpa
+    // Register audio clock via cwpa (header clock_ref=1, body[0..8]=device_audio_clock_ref)
     session
         .transport_mut()
-        .push_device_bytes(make_sync_packet(0xABCD, fourcc::CWPA, 1, &[]));
+        .push_device_bytes(make_sync_packet(1, fourcc::CWPA, 1, &0xABCDu64.to_le_bytes()));
     session.poll_once().unwrap();
 
     let before = session.transport_ref().out_packets.len();
