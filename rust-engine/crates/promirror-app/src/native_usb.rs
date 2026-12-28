@@ -15,6 +15,7 @@ use promirror_ipc::protocol::{
 };
 use promirror_ipc::ring::qpc_now;
 use promirror_ipc::sps::patch_annexb_sps_zero_reorder;
+use promirror_media::scheduling::MmcssGuard;
 use promirror_usb_ios::libusb0_transport::Libusb0DynamicTransport;
 use promirror_usb_ios::sbuf::ScreenRotation;
 use promirror_usb_ios::session::{CmioConfig, CmioEvent, CmioSession};
@@ -278,6 +279,9 @@ fn native_usb_worker(
         );
 
         let mut session = CmioSession::new(transport, CmioConfig::default());
+        // Elevate active USB receive thread to MMCSS Games priority so OBS/TikTok/games
+        // cannot preempt USB Bulk IN reads or delay `ASYN/need` replies.
+        let _mmcss_usb = MmcssGuard::enter("Games");
         if let Err(e) = session.start() {
             tracing::debug!(%e, "initial CMIO PING write timed out (non-fatal, polling Bulk IN)");
         }

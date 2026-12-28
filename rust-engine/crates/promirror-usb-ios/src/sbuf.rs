@@ -66,6 +66,154 @@ impl SampleTimingInfo {
     }
 }
 
+/// Zero-copy borrowed view of a CoreMedia `sbuf` (`CMSampleBuffer`) for hot-path streaming.
+/// Borrows `sample_data` directly from the USB framer buffer without copying `sdat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleBufferRef<'a> {
+    pub output_presentation_ts: CmTime,
+    pub format_desc: Option<FormatDescription>,
+    pub sample_data: &'a [u8],
+    pub rotation: Option<ScreenRotation>,
+}
+
+impl<'a> SampleBufferRef<'a> {
+    /// Zero-copy decode of an `sbuf` (`0x73627566`) atom (`FUN_100232f0`).
+    pub fn decode(buf: &'a [u8]) -> Result<(Self, &'a [u8])> {
+        let (mut payload, rest) = read_expected_atom(buf, fourcc::SBUF)?;
+
+        let mut opts = CmTime::default();
+        let mut format_desc = None;
+        let mut sample_data: &'a [u8] = &[];
+        let mut rotation = None;
+
+        while !payload.is_empty() {
+            let atom_start = payload;
+            let (magic, atom_payload, next_payload) = read_atom(payload)?;
+            let atom_full = &atom_start[..8 + atom_payload.len()];
+            payload = next_payload;
+
+            match magic {
+                fourcc::OPTS => {
+                    opts = CmTime::from_le_bytes(atom_payload)?;
+                }
+                fourcc::FDSC => {
+                    let (fd, _) = FormatDescription::decode(atom_full)?;
+                    format_desc = Some(fd);
+                }
+                fourcc::SDAT => {
+                    sample_data = atom_payload;
+                }
+                fourcc::SATT => {
+                    if let Ok((dict, _)) = CmDict::decode_with_magic(atom_full, fourcc::SATT) {
+                        rotation = extract_rotation_from_satt(&dict);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok((
+            Self {
+                output_presentation_ts: opts,
+                format_desc,
+                sample_data,
+                rotation,
+            },
+            rest,
+        ))
+    }
+
+    /// Single-allocation AVCC -> Annex-B conversion (prepending SPS/PPS on IDR frames in the
+    /// same `Vec` allocation — zero intermediate buffer copies!).
+    pub fn video_to_annex_b(&self, cached_params_annex_b: Option<&[u8]>) -> Result<(Vec<u8>, bool)> {
+        let inline_params = match &self.format_desc {
+            Some(FormatDescription::Video(v)) => Some(v.to_annex_b_params()),
+            _ => None,
+        };
+        let params_slice = inline_params.as_deref().or(cached_params_annex_b);
+        avcc_to_annex_b_single_alloc(self.sample_data, params_slice)
+    }
+}
+
+fn extract_rotation_from_satt(dict: &CmDict) -> Option<ScreenRotation> {
+    let rot_val = dict
+        .entries
+        .get(1)
+        .and_then(|(_, v)| match v {
+            DictValue::Number(n) => n.as_i64(),
+            _ => None,
+        })
+        .or_else(|| {
+            dict.get_idx(1).and_then(|v| match v {
+                DictValue::Number(n) => n.as_i64(),
+                _ => None,
+            })
+        });
+    rot_val.and_then(ScreenRotation::from_satt_code)
+}
+
+/// Convert 4-byte BE AVCC NALUs into a single Annex-B `Vec<u8>`, prepending `sps_pps_annex_b`
+/// inside the exact same allocation when an IDR slice (NAL type 5) is present.
+pub fn avcc_to_annex_b_single_alloc(
+    avcc: &[u8],
+    sps_pps_annex_b: Option<&[u8]>,
+) -> Result<(Vec<u8>, bool)> {
+    // Fast header-only pass to validate lengths & detect IDR without allocating.
+    let mut is_idr = false;
+    let mut off = 0usize;
+    let mut out_len = 0usize;
+    while off < avcc.len() {
+        if off + 4 > avcc.len() {
+            return Err(UsbIosError::Truncated {
+                expected: off + 4,
+                actual: avcc.len(),
+            });
+        }
+        let nalu_len =
+            u32::from_be_bytes([avcc[off], avcc[off + 1], avcc[off + 2], avcc[off + 3]]) as usize;
+        off += 4;
+        if nalu_len == 0 {
+            continue;
+        }
+        if off + nalu_len > avcc.len() {
+            return Err(UsbIosError::Truncated {
+                expected: off + nalu_len,
+                actual: avcc.len(),
+            });
+        }
+        if (avcc[off] & 0x1F) == 5 {
+            is_idr = true;
+        }
+        out_len += 4 + nalu_len;
+        off += nalu_len;
+    }
+
+    let prefix = if is_idr {
+        sps_pps_annex_b.unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(prefix.len() + out_len);
+    if !prefix.is_empty() {
+        out.extend_from_slice(prefix);
+    }
+
+    off = 0;
+    while off < avcc.len() {
+        let nalu_len =
+            u32::from_be_bytes([avcc[off], avcc[off + 1], avcc[off + 2], avcc[off + 3]]) as usize;
+        off += 4;
+        if nalu_len == 0 {
+            continue;
+        }
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.extend_from_slice(&avcc[off..off + nalu_len]);
+        off += nalu_len;
+    }
+
+    Ok((out, is_idr))
+}
+
 /// Parsed CoreMedia `sbuf` (`CMSampleBuffer`) (`FUN_100232f0`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleBuffer {
@@ -133,24 +281,7 @@ impl SampleBuffer {
                     // `satt` IS itself the dictionary container (FUN_100232f0 line 28044:
                     // `FUN_10024b30(atom_full, len, 0x73617474)`), containing `keyv` entries directly.
                     if let Ok((dict, _)) = CmDict::decode_with_magic(atom_full, fourcc::SATT) {
-                        // Verified from FUN_1002a7d0 (line 33046): entry at vector index 1 holds
-                        // the orientation/rotation code (0=0°, 4=90°, 3=180°, 7=270°).
-                        let rot_val = dict
-                            .entries
-                            .get(1)
-                            .and_then(|(_, v)| match v {
-                                DictValue::Number(n) => n.as_i64(),
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                dict.get_idx(1).and_then(|v| match v {
-                                    DictValue::Number(n) => n.as_i64(),
-                                    _ => None,
-                                })
-                            });
-                        if let Some(code) = rot_val {
-                            rotation = ScreenRotation::from_satt_code(code);
-                        }
+                        rotation = extract_rotation_from_satt(&dict);
                         attachments = Some(dict);
                     }
                 }

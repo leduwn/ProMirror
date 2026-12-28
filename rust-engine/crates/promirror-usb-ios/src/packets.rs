@@ -58,8 +58,31 @@ impl AsynPacket {
     }
 }
 
-/// Decode a single complete CMIO USB packet (whose 4-byte LE length equals `raw.len()`).
-pub fn decode_packet(raw: &[u8]) -> Result<CmioPacket> {
+/// Zero-copy borrowed top-level CMIO USB packet referencing [`CmioFramer`]'s internal buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmioPacketRef<'a> {
+    Ping {
+        payload: [u8; 8],
+    },
+    Sync {
+        clock_ref: u64,
+        sub_magic: u32,
+        correlation_id: u64,
+        body: &'a [u8],
+    },
+    Asyn {
+        clock_ref: u64,
+        sub_magic: u32,
+        body: &'a [u8],
+    },
+    Unknown {
+        magic: u32,
+        body: &'a [u8],
+    },
+}
+
+/// Zero-copy decode of a complete CMIO USB packet slice.
+pub fn decode_packet_ref(raw: &[u8]) -> Result<CmioPacketRef<'_>> {
     if raw.len() < 8 {
         return Err(UsbIosError::Truncated {
             expected: 8,
@@ -85,7 +108,7 @@ pub fn decode_packet(raw: &[u8]) -> Result<CmioPacket> {
                 });
             }
             let payload: [u8; 8] = pkt[8..16].try_into().unwrap();
-            Ok(CmioPacket::Ping { payload })
+            Ok(CmioPacketRef::Ping { payload })
         }
         fourcc::SYNC => {
             if pkt.len() < 28 {
@@ -97,12 +120,12 @@ pub fn decode_packet(raw: &[u8]) -> Result<CmioPacket> {
             let clock_ref = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
             let correlation_id = u64::from_le_bytes(pkt[20..28].try_into().unwrap());
-            Ok(CmioPacket::Sync(SyncPacket {
+            Ok(CmioPacketRef::Sync {
                 clock_ref,
                 sub_magic,
                 correlation_id,
-                body: pkt[28..].to_vec(),
-            }))
+                body: &pkt[28..],
+            })
         }
         fourcc::ASYN => {
             if pkt.len() < 20 {
@@ -113,15 +136,46 @@ pub fn decode_packet(raw: &[u8]) -> Result<CmioPacket> {
             }
             let clock_ref = u64::from_le_bytes(pkt[8..16].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
-            Ok(CmioPacket::Asyn(AsynPacket {
+            Ok(CmioPacketRef::Asyn {
                 clock_ref,
                 sub_magic,
-                body: pkt[20..].to_vec(),
-            }))
+                body: &pkt[20..],
+            })
         }
-        other => Ok(CmioPacket::Unknown {
+        other => Ok(CmioPacketRef::Unknown {
             magic: other,
-            body: pkt[8..].to_vec(),
+            body: &pkt[8..],
+        }),
+    }
+}
+
+/// Decode a single complete CMIO USB packet (whose 4-byte LE length equals `raw.len()`).
+pub fn decode_packet(raw: &[u8]) -> Result<CmioPacket> {
+    match decode_packet_ref(raw)? {
+        CmioPacketRef::Ping { payload } => Ok(CmioPacket::Ping { payload }),
+        CmioPacketRef::Sync {
+            clock_ref,
+            sub_magic,
+            correlation_id,
+            body,
+        } => Ok(CmioPacket::Sync(SyncPacket {
+            clock_ref,
+            sub_magic,
+            correlation_id,
+            body: body.to_vec(),
+        })),
+        CmioPacketRef::Asyn {
+            clock_ref,
+            sub_magic,
+            body,
+        } => Ok(CmioPacket::Asyn(AsynPacket {
+            clock_ref,
+            sub_magic,
+            body: body.to_vec(),
+        })),
+        CmioPacketRef::Unknown { magic, body } => Ok(CmioPacket::Unknown {
+            magic,
+            body: body.to_vec(),
         }),
     }
 }
@@ -137,7 +191,7 @@ pub struct CmioFramer {
 impl CmioFramer {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(256 * 1024),
+            buf: Vec::with_capacity(512 * 1024),
             read_pos: 0,
         }
     }
@@ -147,21 +201,26 @@ impl CmioFramer {
         if self.read_pos > 0 && self.read_pos == self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
-        } else if self.read_pos > 65_536 {
+        } else if self.read_pos > 256 * 1024 {
             self.buf.drain(..self.read_pos);
             self.read_pos = 0;
         }
         self.buf.extend_from_slice(chunk);
     }
 
-    /// Pop the next complete raw packet if available.
-    pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>> {
+    /// Zero-copy pop of the next complete raw packet slice from the internal buffer.
+    pub fn next_packet_slice(&mut self) -> Result<Option<&[u8]>> {
         let avail = self.buf.len() - self.read_pos;
         if avail < 8 {
             return Ok(None);
         }
-        let slice = &self.buf[self.read_pos..];
-        let total_len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        let start = self.read_pos;
+        let total_len = u32::from_le_bytes([
+            self.buf[start],
+            self.buf[start + 1],
+            self.buf[start + 2],
+            self.buf[start + 3],
+        ]) as usize;
         if total_len < 8 || total_len > MAX_CMIO_PACKET_SIZE {
             return Err(UsbIosError::InvalidLength {
                 len: total_len as u32,
@@ -171,13 +230,23 @@ impl CmioFramer {
         if avail < total_len {
             return Ok(None);
         }
-        let pkt = slice[..total_len].to_vec();
-        self.read_pos += total_len;
+        self.read_pos = start + total_len;
+        Ok(Some(&self.buf[start..start + total_len]))
+    }
+
+    /// Reset internal buffer offsets once all packets have been consumed.
+    pub fn compact_if_empty(&mut self) {
         if self.read_pos == self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
         }
-        Ok(Some(pkt))
+    }
+
+    /// Pop the next complete raw packet as an owned `Vec<u8>`.
+    pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>> {
+        let pkt = self.next_packet_slice()?.map(|s| s.to_vec());
+        self.compact_if_empty();
+        Ok(pkt)
     }
 
     pub fn buffered_len(&self) -> usize {

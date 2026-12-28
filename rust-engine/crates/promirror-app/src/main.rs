@@ -877,19 +877,27 @@ impl ProMirrorApp {
             None
         };
 
-        // Spawn 32-bit headless iOS AirPlay bridge (with `--no-usb` when Pure-Rust 64-bit USB is active)
-        let bridge = BridgeClient::spawn(
-            &self.session,
-            &cfg.airplay_name,
-            cfg.airplay_resolution,
-            cfg.airplay_enabled,
-            !use_native_usb,
-            self.proxy.clone(),
-        )
-        .ok();
-        if bridge.is_none() {
-            primary.state.set_toast("Không tìm thấy promirror-bridge-x86.exe");
-        }
+        // Spawn 32-bit headless iOS AirPlay bridge ONLY when AirPlay is enabled or legacy USB is requested.
+        // When AirPlay is disabled & Pure-Rust 64-bit USB is active, ZERO 32-bit bridge process is spawned!
+        let need_bridge = cfg.airplay_enabled || !use_native_usb;
+        let bridge = if need_bridge {
+            let b = BridgeClient::spawn(
+                &self.session,
+                &cfg.airplay_name,
+                cfg.airplay_resolution,
+                cfg.airplay_enabled,
+                !use_native_usb,
+                self.proxy.clone(),
+            )
+            .ok();
+            if b.is_none() {
+                primary.state.set_toast("Không tìm thấy promirror-bridge-x86.exe");
+            }
+            b
+        } else {
+            primary.state.bridge_ready = true;
+            None
+        };
 
         let want_vcam = cfg.vcam_enabled;
         self.slots.push(primary);
