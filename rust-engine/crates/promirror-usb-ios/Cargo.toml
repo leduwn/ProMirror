@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 tracing.workspace = true
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

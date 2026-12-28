@@ -152,6 +152,7 @@ mod win_libusb0 {
     type FnClaimInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type FnReleaseInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type FnClearHalt = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    type FnReset = unsafe extern "C" fn(*mut c_void) -> c_int;
     type FnControlMsg =
         unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, *mut c_char, c_int, c_int)
             -> c_int;
@@ -174,6 +175,7 @@ mod win_libusb0 {
         claim_interface: FnClaimInterface,
         release_interface: FnReleaseInterface,
         clear_halt: FnClearHalt,
+        reset: FnReset,
         control_msg: FnControlMsg,
         bulk_read: FnBulkRead,
         bulk_write: FnBulkWrite,
@@ -239,6 +241,7 @@ mod win_libusb0 {
                     claim_interface: load_sym(module, b"usb_claim_interface\0")?,
                     release_interface: load_sym(module, b"usb_release_interface\0")?,
                     clear_halt: load_sym(module, b"usb_clear_halt\0")?,
+                    reset: load_sym(module, b"usb_reset\0")?,
                     control_msg: load_sym(module, b"usb_control_msg\0")?,
                     bulk_read: load_sym(module, b"usb_bulk_read\0")?,
                     bulk_write: load_sym(module, b"usb_bulk_write\0")?,
@@ -292,7 +295,9 @@ mod win_libusb0 {
                 buf.len(),
             );
             if n > 0 {
-                String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+                String::from_utf8_lossy(&buf[..n as usize])
+                    .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                    .to_string()
             } else {
                 String::new()
             }
@@ -305,12 +310,13 @@ mod win_libusb0 {
         interface_number: u8,
         ep_in: u8,
         ep_out: u8,
+        usbmux_interface: Option<u8>,
+        usbmux_in: Option<u8>,
+        usbmux_out: Option<u8>,
     }
 
-    /// Scan all USB configurations of `dev` for the QuickTime CMIO interface (`0xFF/0x2A`).
-    /// If not explicitly present in cached descriptors (some libusb-win32 versions only expose
-    /// the usbmux interface), also reports a fallback match when the device has >= 5 configs
-    /// or active config == 5 using `usbmux_ep + 1` (`FUN_1001db30` / `FUN_10034c10`).
+    /// Scan all USB configurations of `dev` for the QuickTime CMIO interface (`0xFF/0x2A`)
+    /// alongside the `usbmux` interface (`0xFF/0xFE/0x02`) in the same configuration.
     unsafe fn scan_qt_config(dev: *const UsbDevice) -> Option<QtConfigMatch> {
         let num_cfg = (*dev).descriptor.b_num_configurations as usize;
         let cfg_base = (*dev).config;
@@ -328,6 +334,9 @@ mod win_libusb0 {
             if if_base.is_null() || num_if == 0 {
                 continue;
             }
+
+            let mut qt_in_cfg: Option<(u8, u8, u8)> = None;
+            let mut mux_in_cfg: Option<(u8, u8, u8)> = None;
 
             for ii in 0..num_if {
                 let iface = if_base.add(ii);
@@ -363,36 +372,99 @@ mod win_libusb0 {
 
                     if let (Some(in_ep), Some(out_ep)) = (ep_in, ep_out) {
                         if cls == QT_INTERFACE_CLASS && sub == QT_INTERFACE_SUBCLASS {
-                            return Some(QtConfigMatch {
-                                config_value: cfg_val,
-                                interface_number: (*alt).b_interface_number,
-                                ep_in: in_ep,
-                                ep_out: out_ep,
-                            });
-                        }
-                        if cls == USBMUX_CLASS
+                            qt_in_cfg = Some(((*alt).b_interface_number, in_ep, out_ep));
+                        } else if cls == USBMUX_CLASS
                             && sub == USBMUX_SUBCLASS
                             && proto == USBMUX_PROTOCOL
                         {
-                            // Keep fallback (`FUN_1001db30` / `FUN_10034c10`: ep + 1)
-                            usbmux_fallback = Some(QtConfigMatch {
-                                config_value: cfg_val,
-                                interface_number: (*alt).b_interface_number,
-                                ep_in: in_ep.wrapping_add(1),
-                                ep_out: out_ep.wrapping_add(1),
-                            });
+                            mux_in_cfg = Some(((*alt).b_interface_number, in_ep, out_ep));
                         }
                     }
                 }
             }
+
+            if let Some((qt_if, qt_in, qt_out)) = qt_in_cfg {
+                return Some(QtConfigMatch {
+                    config_value: cfg_val,
+                    interface_number: qt_if,
+                    ep_in: qt_in,
+                    ep_out: qt_out,
+                    usbmux_interface: mux_in_cfg.map(|m| m.0),
+                    usbmux_in: mux_in_cfg.map(|m| m.1),
+                    usbmux_out: mux_in_cfg.map(|m| m.2),
+                });
+            }
+
+            if let Some((mux_if, mux_in, mux_out)) = mux_in_cfg {
+                usbmux_fallback = Some(QtConfigMatch {
+                    config_value: cfg_val,
+                    interface_number: mux_if,
+                    ep_in: mux_in.wrapping_add(1),
+                    ep_out: mux_out.wrapping_add(1),
+                    usbmux_interface: Some(mux_if),
+                    usbmux_in: Some(mux_in),
+                    usbmux_out: Some(mux_out),
+                });
+            }
         }
 
-        // Only return the usbmux+1 fallback if the device actually exposes >= 5 configurations
-        // (i.e. QT hidden configuration is already unlocked).
         if num_cfg >= 5 {
             usbmux_fallback
         } else {
             None
+        }
+    }
+
+    struct RawEpTransport<'a> {
+        api: &'a Libusb0Api,
+        handle: *mut c_void,
+        ep_in: c_int,
+        ep_out: c_int,
+    }
+
+    impl<'a> UsbTransport for RawEpTransport<'a> {
+        fn bulk_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
+            let rc = unsafe {
+                (self.api.bulk_read)(
+                    self.handle,
+                    self.ep_in,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len() as c_int,
+                    timeout.as_millis().min(c_int::MAX as u128) as c_int,
+                )
+            };
+            if rc >= 0 {
+                Ok(rc as usize)
+            } else if rc == LIBUSB0_ETIMEDOUT {
+                Ok(0)
+            } else {
+                Err(UsbIosError::Transport(format!(
+                    "libusb0 usbmux bulk_read(ep=0x{:02X}) failed ({rc}): {}",
+                    self.ep_in,
+                    self.api.last_error()
+                )))
+            }
+        }
+
+        fn bulk_write(&mut self, data: &[u8], timeout: Duration) -> Result<()> {
+            let rc = unsafe {
+                (self.api.bulk_write)(
+                    self.handle,
+                    self.ep_out,
+                    data.as_ptr().cast::<c_char>(),
+                    data.len() as c_int,
+                    timeout.as_millis().min(c_int::MAX as u128) as c_int,
+                )
+            };
+            if rc < 0 {
+                Err(UsbIosError::Transport(format!(
+                    "libusb0 usbmux bulk_write(ep=0x{:02X}) failed ({rc}): {}",
+                    self.ep_out,
+                    self.api.last_error()
+                )))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -403,6 +475,9 @@ mod win_libusb0 {
         interface_num: c_int,
         ep_in: c_int,
         ep_out: c_int,
+        usbmux_interface: Option<c_int>,
+        usbmux_in: Option<c_int>,
+        usbmux_out: Option<c_int>,
         info: IosUsbDeviceInfo,
     }
 
@@ -472,6 +547,136 @@ mod win_libusb0 {
                 }
                 Ok(results)
             }
+        }
+
+        /// Dump all configurations, interfaces, altsettings, and endpoints of the first Apple iOS device.
+        pub fn dump_descriptors(dll_path: Option<&str>) -> Result<String> {
+            let api = Libusb0Api::load(dll_path)?;
+            let mut out = String::new();
+            unsafe {
+                (api.find_busses)();
+                (api.find_devices)();
+                let mut bus = (api.get_busses)();
+                while !bus.is_null() {
+                    let mut dev = (*bus).devices;
+                    while !dev.is_null() {
+                        let vid = (*dev).descriptor.id_vendor;
+                        let pid = (*dev).descriptor.id_product;
+                        if is_apple_ios_vid_pid(vid, pid) {
+                            let num_cfg = (*dev).descriptor.b_num_configurations as usize;
+                            out.push_str(&format!(
+                                "Device VID=0x{vid:04X} PID=0x{pid:04X} bNumConfigurations={num_cfg}\n"
+                            ));
+                            let cfg_base = (*dev).config;
+                            if !cfg_base.is_null() {
+                                for ci in 0..num_cfg {
+                                    let cfg = cfg_base.add(ci);
+                                    let cfg_val = (*cfg).b_configuration_value;
+                                    let num_if = (*cfg).b_num_interfaces as usize;
+                                    out.push_str(&format!(
+                                        "  Config #{ci} (bConfigurationValue={cfg_val}, interfaces={num_if}):\n"
+                                    ));
+                                    let if_base = (*cfg).interface;
+                                    if !if_base.is_null() {
+                                        for ii in 0..num_if {
+                                            let iface = if_base.add(ii);
+                                            let num_alt = (*iface).num_altsetting;
+                                            let alt_base = (*iface).altsetting;
+                                            if !alt_base.is_null() && num_alt > 0 {
+                                                for ai in 0..num_alt as usize {
+                                                    let alt = alt_base.add(ai);
+                                                    let if_num = (*alt).b_interface_number;
+                                                    let alt_num = (*alt).b_alternate_setting;
+                                                    let cls = (*alt).b_interface_class;
+                                                    let sub = (*alt).b_interface_sub_class;
+                                                    let proto = (*alt).b_interface_protocol;
+                                                    let num_ep = (*alt).b_num_endpoints as usize;
+                                                    out.push_str(&format!(
+                                                        "    IF {if_num} alt={alt_num} class=0x{cls:02X} sub=0x{sub:02X} proto=0x{proto:02X} eps={num_ep}:"
+                                                    ));
+                                                    let ep_base = (*alt).endpoint;
+                                                    if !ep_base.is_null() {
+                                                        for ei in 0..num_ep {
+                                                            let ep = ep_base.add(ei);
+                                                            let addr = (*ep).b_endpoint_address;
+                                                            let attr = (*ep).bm_attributes;
+                                                            let mps = (*ep).w_max_packet_size;
+                                                            out.push_str(&format!(
+                                                                " [ep=0x{addr:02X} attr=0x{attr:02X} mps={mps}]"
+                                                            ));
+                                                        }
+                                                    }
+                                                    out.push('\n');
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        dev = (*dev).next;
+                    }
+                    bus = (*bus).next;
+                }
+            }
+            Ok(out)
+        }
+
+        /// Reset QuickTime hidden config (`0x40/0x52 wIndex=0` -> wait -> `wIndex=2`) so iOS
+        /// restarts a fresh QuickTime CMIO USB listener even if a previous session sent `hpd0`.
+        pub fn reset_quicktime_config(
+            dll_path: Option<&str>,
+            serial_filter: Option<&str>,
+        ) -> Result<()> {
+            let api = Libusb0Api::load(dll_path)?;
+            unsafe {
+                (api.find_busses)();
+                (api.find_devices)();
+                let mut bus = (api.get_busses)();
+                while !bus.is_null() {
+                    let mut dev = (*bus).devices;
+                    while !dev.is_null() {
+                        let vid = (*dev).descriptor.id_vendor;
+                        let pid = (*dev).descriptor.id_product;
+                        if is_apple_ios_vid_pid(vid, pid) {
+                            let i_serial = (*dev).descriptor.i_serial_number;
+                            let handle = (api.open)(dev);
+                            if handle.is_null() {
+                                dev = (*dev).next;
+                                continue;
+                            }
+                            let serial = api.read_serial(handle, i_serial);
+                            if let Some(want) = serial_filter {
+                                if serial != want {
+                                    (api.close)(handle);
+                                    dev = (*dev).next;
+                                    continue;
+                                }
+                            }
+                            // Disable hidden QT config (wIndex=0), trigger USB bus reset so iOS
+                            // clears any stale CMIO endpoint FIFO, wait for re-enumeration, then re-enable.
+                            let _ = (api.control_msg)(
+                                handle,
+                                QT_ENABLE_REQ_TYPE as c_int,
+                                QT_ENABLE_REQUEST as c_int,
+                                0,
+                                0,
+                                std::ptr::null_mut(),
+                                0,
+                                QT_ENABLE_TIMEOUT_MS as c_int,
+                            );
+                            let rc_rst = (api.reset)(handle);
+                            eprintln!("[libusb0 dbg] usb_reset={rc_rst}");
+                            (api.close)(handle);
+                            std::thread::sleep(Duration::from_millis(1500));
+                            return Self::activate_quicktime_config(dll_path, serial_filter);
+                        }
+                        dev = (*dev).next;
+                    }
+                    bus = (*bus).next;
+                }
+            }
+            Err(UsbIosError::Transport("no Apple iOS device found to reset".into()))
         }
 
         /// Send the verified QuickTime hidden configuration activation sequence
@@ -603,6 +808,7 @@ mod win_libusb0 {
                             }
 
                             let active = api.get_active_config(handle);
+                            eprintln!("[libusb0 dbg] open_ready: active={active:?} qt_cfg={}", qt.config_value);
                             if active != Some(qt.config_value) {
                                 let rc = (api.set_configuration)(handle, qt.config_value as c_int);
                                 if rc < 0 {
@@ -613,6 +819,7 @@ mod win_libusb0 {
                                         qt.config_value
                                     )));
                                 }
+                                std::thread::sleep(Duration::from_millis(300));
                             }
 
                             let claim_rc =
@@ -647,6 +854,9 @@ mod win_libusb0 {
                                 interface_num: qt.interface_number as c_int,
                                 ep_in: qt.ep_in as c_int,
                                 ep_out: qt.ep_out as c_int,
+                                usbmux_interface: qt.usbmux_interface.map(|v| v as c_int),
+                                usbmux_in: qt.usbmux_in.map(|v| v as c_int),
+                                usbmux_out: qt.usbmux_out.map(|v| v as c_int),
                                 info,
                             });
                         }
@@ -660,6 +870,70 @@ mod win_libusb0 {
             Err(UsbIosError::Transport(
                 "no iOS device with QuickTime CMIO configuration ready on libusb0".into(),
             ))
+        }
+
+        /// Perform a full `usbmux` v2 + `lockdownd StartSession` + TLS mutual-auth
+        /// handshake on Interface 1 (`0xFF/0xFE/0x02`) using the pair record in
+        /// `C:\ProgramData\Apple\Lockdown`, then re-claim Interface 2 and clear halt on
+        /// the QuickTime CMIO endpoints (`FUN_10034c10`).
+        pub fn unlock_cmio_via_lockdown(
+            &mut self,
+        ) -> Result<crate::usbmux_lockdown::LockdownSessionInfo> {
+            use crate::usbmux_lockdown::{LockdownPairRecord, UsbMuxClient, LOCKDOWN_PORT};
+
+            let (mux_if, mux_in, mux_out) = match (
+                self.usbmux_interface,
+                self.usbmux_in,
+                self.usbmux_out,
+            ) {
+                (Some(i), Some(ep_i), Some(ep_o)) => (i, ep_i, ep_o),
+                _ => {
+                    return Err(UsbIosError::Transport(
+                        "usbmux interface (0xFF/0xFE/0x02) not found in active configuration"
+                            .into(),
+                    ));
+                }
+            };
+
+            let pair = LockdownPairRecord::load_for_udid(&self.info.serial_number)?;
+
+            unsafe {
+                let _ = (self.api.release_interface)(self.handle, self.interface_num);
+                let rc_claim_mux = (self.api.claim_interface)(self.handle, mux_if);
+                if rc_claim_mux < 0 {
+                    return Err(UsbIosError::Transport(format!(
+                        "claim usbmux interface {mux_if} failed ({rc_claim_mux}): {}",
+                        self.api.last_error()
+                    )));
+                }
+                let _ = (self.api.clear_halt)(self.handle, mux_in as u32);
+                let _ = (self.api.clear_halt)(self.handle, mux_out as u32);
+            }
+
+            let raw = RawEpTransport {
+                api: &self.api,
+                handle: self.handle,
+                ep_in: mux_in,
+                ep_out: mux_out,
+            };
+            let mut mux = UsbMuxClient::new(raw);
+            mux.handshake_version()?;
+            mux.tcp_connect(LOCKDOWN_PORT)?;
+            let info = mux.lockdown_authenticate(&pair)?;
+
+            // Match libwxaus.dll (FUN_10031520 + FUN_10034c10): keep ONLY Interface 1 claimed
+            // (do NOT call claim_interface(2) after claim_interface(1) on libusb0.sys!),
+            // just clear_halt on 0x86 & 0x05 and transfer directly like FUN_10034850!
+            unsafe {
+                let rc_ch_in = (self.api.clear_halt)(self.handle, self.ep_in as u32);
+                let rc_ch_out = (self.api.clear_halt)(self.handle, self.ep_out as u32);
+                self.interface_num = mux_if;
+                eprintln!(
+                    "[libusb0 dbg] after lockdown (kept IF {mux_if} claimed like libwxaus): clear_halt(0x{:02X})={} clear_halt(0x{:02X})={}",
+                    self.ep_in, rc_ch_in, self.ep_out, rc_ch_out
+                );
+            }
+            Ok(info)
         }
 
         pub fn device_info(&self) -> &IosUsbDeviceInfo {

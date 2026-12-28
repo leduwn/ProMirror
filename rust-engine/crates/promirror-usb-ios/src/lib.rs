@@ -11,6 +11,7 @@ pub mod packets;
 pub mod sbuf;
 pub mod session;
 pub mod usb_transport;
+pub mod usbmux_lockdown;
 
 use std::fmt;
 

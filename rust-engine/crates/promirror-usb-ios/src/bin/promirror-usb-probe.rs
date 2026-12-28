@@ -23,6 +23,9 @@ enum Backend {
 struct Args {
     list_only: bool,
     activate_only: bool,
+    reset_qt: bool,
+    dump_usb: bool,
+    verbose: bool,
     duration_secs: u64,
     serial: Option<String>,
     dll_path: Option<String>,
@@ -30,10 +33,43 @@ struct Args {
     backend: Backend,
 }
 
+struct LoggingTransport<T> {
+    inner: T,
+    verbose: bool,
+    rx_count: u64,
+    tx_count: u64,
+}
+
+impl<T: UsbTransport> UsbTransport for LoggingTransport<T> {
+    fn bulk_read(&mut self, buf: &mut [u8], timeout: Duration) -> promirror_usb_ios::Result<usize> {
+        let n = self.inner.bulk_read(buf, timeout)?;
+        if self.verbose && n > 0 {
+            self.rx_count += 1;
+            let show = n.min(32);
+            let hex: Vec<String> = buf[..show].iter().map(|b| format!("{b:02X}")).collect();
+            println!("[usb RX #{}] {} bytes: {}", self.rx_count, n, hex.join(" "));
+        }
+        Ok(n)
+    }
+
+    fn bulk_write(&mut self, data: &[u8], timeout: Duration) -> promirror_usb_ios::Result<()> {
+        if self.verbose {
+            self.tx_count += 1;
+            let show = data.len().min(32);
+            let hex: Vec<String> = data[..show].iter().map(|b| format!("{b:02X}")).collect();
+            println!("[usb TX #{}] {} bytes: {}", self.tx_count, data.len(), hex.join(" "));
+        }
+        self.inner.bulk_write(data, timeout)
+    }
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         list_only: false,
         activate_only: false,
+        reset_qt: false,
+        dump_usb: false,
+        verbose: false,
         duration_secs: 10,
         serial: None,
         dll_path: None,
@@ -47,6 +83,9 @@ fn parse_args() -> Args {
         match raw[i].as_str() {
             "--list" | "-l" => args.list_only = true,
             "--activate-only" => args.activate_only = true,
+            "--reset-qt" => args.reset_qt = true,
+            "--dump-usb" => args.dump_usb = true,
+            "--verbose" | "-v" => args.verbose = true,
             "--duration" | "-d" => {
                 if let Some(v) = raw.get(i + 1) {
                     args.duration_secs = v.parse().unwrap_or(10);
@@ -102,15 +141,25 @@ fn run_stream<T: UsbTransport>(
     transport: T,
     duration_secs: u64,
     dump_h264: Option<&str>,
+    verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut h264_file = match dump_h264 {
         Some(path) => Some(File::create(path)?),
         None => None,
     };
 
+    let transport = LoggingTransport {
+        inner: transport,
+        verbose,
+        rx_count: 0,
+        tx_count: 0,
+    };
     let mut session = CmioSession::new(transport, CmioConfig::default());
-    println!("[cmio] Sending initial 16-byte PING...");
-    session.start()?;
+    println!("[cmio] Sending initial 16-byte PING (ignoring timeout like FUN_1001db30)...");
+    if let Err(e) = session.start() {
+        println!("[cmio] Initial PING write returned: {e} — continuing to read ep IN...");
+    }
+    std::thread::sleep(Duration::from_millis(200));
 
     let start = Instant::now();
     let deadline = Duration::from_secs(duration_secs);
@@ -226,6 +275,25 @@ fn main() {
     let dll = args.dll_path.as_deref();
     let serial = args.serial.as_deref();
 
+    if args.dump_usb {
+        match Libusb0DynamicTransport::dump_descriptors(dll) {
+            Ok(s) => print!("{s}"),
+            Err(e) => {
+                eprintln!("[error] {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.reset_qt {
+        println!("[qt] Resetting QuickTime USB configuration (wIndex=0 -> wIndex=2)...");
+        if let Err(e) = Libusb0DynamicTransport::reset_quicktime_config(dll, serial) {
+            eprintln!("[qt] Reset warning: {e}");
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+
     if args.list_only {
         println!("=== ProMirror 64-bit iOS USB Probe (List) ===");
         let mut any_ok = false;
@@ -305,9 +373,20 @@ fn main() {
 
     match args.backend {
         Backend::Libusb0 => match Libusb0DynamicTransport::open_first_ready(dll, serial, true) {
-            Ok(t) => {
+            Ok(mut t) => {
                 println!("[libusb0 x64] Opened iOS device: {:?}", t.device_info());
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref()) {
+                match t.unlock_cmio_via_lockdown() {
+                    Ok(info) => {
+                        println!(
+                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?}",
+                            info.device_name, info.product_version, info.product_type, info.session_id
+                        );
+                    }
+                    Err(e) => {
+                        println!("[lockdown] Warning (continuing anyway): {e}");
+                    }
+                }
+                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -320,7 +399,7 @@ fn main() {
         Backend::Libusb1 => match LibusbDynamicTransport::open_first_ready(dll, serial) {
             Ok(t) => {
                 println!("[libusb-1.0 x64] Opened iOS device: {:?}", t.device_info());
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref()) {
+                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -331,9 +410,20 @@ fn main() {
             }
         },
         Backend::Auto => match Libusb0DynamicTransport::open_first_ready(dll, serial, true) {
-            Ok(t) => {
+            Ok(mut t) => {
                 println!("[libusb0 x64] Opened iOS device: {:?}", t.device_info());
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref()) {
+                match t.unlock_cmio_via_lockdown() {
+                    Ok(info) => {
+                        println!(
+                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?}",
+                            info.device_name, info.product_version, info.product_type, info.session_id
+                        );
+                    }
+                    Err(e) => {
+                        println!("[lockdown] Warning (continuing anyway): {e}");
+                    }
+                }
+                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -341,7 +431,7 @@ fn main() {
             Err(e0) => match LibusbDynamicTransport::open_first_ready(dll, serial) {
                 Ok(t) => {
                     println!("[libusb-1.0 x64] Opened iOS device: {:?}", t.device_info());
-                    if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref()) {
+                    if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                         eprintln!("[error] {e}");
                         std::process::exit(1);
                     }

@@ -146,10 +146,11 @@ impl<T: UsbTransport> CmioSession<T> {
     }
 
     /// Initiate the QuickTime CMIO USB stream by sending the initial 16-byte `PING`
-    /// (`FUN_1001db30` line 24136).
+    /// (`FUN_1001db30` line 24136, 1000 ms timeout).
     pub fn start(&mut self) -> Result<()> {
         let ping = build_ping();
-        self.transport.bulk_write(&ping, self.config.io_timeout)
+        let timeout = self.config.io_timeout.max(Duration::from_millis(1000));
+        self.transport.bulk_write(&ping, timeout)
     }
 
     /// Perform one Bulk IN read + drain and process every complete CMIO packet,
