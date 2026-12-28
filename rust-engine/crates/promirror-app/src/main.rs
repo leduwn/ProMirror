@@ -303,7 +303,10 @@ struct MirrorWindowSlot {
     dec_ms_sum: f64,
     gpu_ms_sum: f64,
     e2e_ms_sum: f64,
+    e2e_max_ms: f64,
     capture_to_decode_ms_sum: f64,
+    present_dts_ms: Vec<f32>,
+    last_audio_pkts: u64,
 }
 
 impl MirrorWindowSlot {
@@ -384,7 +387,10 @@ impl MirrorWindowSlot {
             dec_ms_sum: 0.0,
             gpu_ms_sum: 0.0,
             e2e_ms_sum: 0.0,
+            e2e_max_ms: 0.0,
             capture_to_decode_ms_sum: 0.0,
+            present_dts_ms: Vec::with_capacity(128),
+            last_audio_pkts: 0,
         })
     }
 
@@ -591,12 +597,23 @@ impl MirrorWindowSlot {
     fn record_video_present(&mut self) {
         let Some((capture_qpc, decoded_qpc)) = self.pending_present_qpc.take() else { return };
         let now = Instant::now();
-        if self.last_present_at.is_some_and(|last| now.duration_since(last) > Duration::from_millis(25)) {
-            self.late_presents += 1;
+        if let Some(last) = self.last_present_at {
+            let dt = now.duration_since(last);
+            let dt_ms = dt.as_secs_f64() as f32 * 1000.0;
+            if self.present_dts_ms.len() < 256 {
+                self.present_dts_ms.push(dt_ms);
+            }
+            if dt > Duration::from_millis(25) {
+                self.late_presents += 1;
+            }
         }
         self.last_present_at = Some(now);
         self.out_frames += 1;
-        self.e2e_ms_sum += qpc_delta_ms(capture_qpc, qpc_now());
+        let e2e = qpc_delta_ms(capture_qpc, qpc_now());
+        self.e2e_ms_sum += e2e;
+        if e2e > self.e2e_max_ms {
+            self.e2e_max_ms = e2e;
+        }
         self.capture_to_decode_ms_sum += qpc_delta_ms(capture_qpc, decoded_qpc);
     }
 
@@ -1780,13 +1797,104 @@ impl ProMirrorApp {
                 slot.state.gpu_ms = (slot.gpu_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
                 slot.state.e2e_ms = (slot.e2e_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
                 if slot.state.mirroring {
-                    let capture_to_decode_ms = slot.capture_to_decode_ms_sum / slot.out_frames.max(1) as f64;
-                    tracing::debug!(stream_id = ?slot.stream_id, usb = slot.state.via_usb,
-                        decoded_fps = slot.state.fps_rx, submitted_fps = slot.state.fps_out,
-                        dropped = slot.dropped_frames, gaps_over_25ms = slot.late_presents,
-                        capture_to_submit_ms = slot.state.e2e_ms, capture_to_decode_ms,
-                        decode_to_submit_ms = f64::from(slot.state.e2e_ms) - capture_to_decode_ms,
-                        "video statistics");
+                    let capture_to_decode_ms =
+                        slot.capture_to_decode_ms_sum / slot.out_frames.max(1) as f64;
+                    let decode_to_submit_ms = f64::from(slot.state.e2e_ms) - capture_to_decode_ms;
+
+                    // Compute inter-frame pacing stats (min / p99 / max ms & 1% low FPS)
+                    let (dt_min, dt_p99, dt_max, fps_1p_low) = if !slot.present_dts_ms.is_empty() {
+                        slot.present_dts_ms
+                            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let len = slot.present_dts_ms.len();
+                        let mn = slot.present_dts_ms[0];
+                        let p99 = slot.present_dts_ms[((len as f32 * 0.99) as usize).min(len - 1)];
+                        let mx = slot.present_dts_ms[len - 1];
+                        let low = if p99 > 0.1 { 1000.0 / p99 } else { 0.0 };
+                        (mn, p99, mx, low)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    };
+
+                    let a_pkts_now = self
+                        .audio_ctrl
+                        .telemetry
+                        .packets_received
+                        .load(Ordering::Relaxed);
+                    let a_pkts_delta = a_pkts_now.saturating_sub(slot.last_audio_pkts);
+                    slot.last_audio_pkts = a_pkts_now;
+                    let a_rate = self
+                        .audio_ctrl
+                        .telemetry
+                        .in_sample_rate
+                        .load(Ordering::Relaxed);
+                    let a_under = self.audio_ctrl.telemetry.underruns.load(Ordering::Relaxed);
+                    let a_over = self.audio_ctrl.telemetry.overruns.load(Ordering::Relaxed);
+                    let a_buf_ms = self
+                        .audio_ctrl
+                        .telemetry
+                        .buffer_ms_x10
+                        .load(Ordering::Relaxed) as f32
+                        / 10.0;
+
+                    tracing::debug!(
+                        stream_id = ?slot.stream_id,
+                        usb = slot.state.via_usb,
+                        decoded_fps = slot.state.fps_rx,
+                        submitted_fps = slot.state.fps_out,
+                        dropped = slot.dropped_frames,
+                        gaps_over_25ms = slot.late_presents,
+                        capture_to_submit_ms = slot.state.e2e_ms,
+                        capture_to_decode_ms,
+                        decode_to_submit_ms,
+                        "video statistics"
+                    );
+
+                    // Append 1 lightweight telemetry line/sec to %LOCALAPPDATA%\ProMirror\live_metrics.log
+                    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                        let dir = PathBuf::from(local_app).join("ProMirror");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let path = dir.join("live_metrics.log");
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                        {
+                            use std::io::Write as _;
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let _ = writeln!(
+                                f,
+                                "ts={ts} dev=\"{}\" via={} res={}x{} rot={} hw={} rx_fps={:.1} out_fps={:.1} low1p={:.1} dt_min={:.2} dt_p99={:.2} dt_max={:.2} dec_ms={:.2} gpu_ms={:.2} c2d_ms={:.2} d2s_ms={:.2} e2e_avg={:.2} e2e_max={:.2} drop={} late25={} aud_hz={} aud_pkts={} aud_buf={:.1}ms und={} ovr={}",
+                                slot.state.device_name,
+                                if slot.state.via_usb { "usb-rust" } else { "airplay" },
+                                slot.state.video_w,
+                                slot.state.video_h,
+                                slot.state.total_rotation(),
+                                if slot.state.hw_decode { "D3D11VA" } else { "SW" },
+                                slot.state.fps_rx,
+                                slot.state.fps_out,
+                                fps_1p_low,
+                                dt_min,
+                                dt_p99,
+                                dt_max,
+                                slot.state.dec_ms,
+                                slot.state.gpu_ms,
+                                capture_to_decode_ms,
+                                decode_to_submit_ms,
+                                slot.state.e2e_ms,
+                                slot.e2e_max_ms,
+                                slot.dropped_frames,
+                                slot.late_presents,
+                                a_rate,
+                                a_pkts_delta,
+                                a_buf_ms,
+                                a_under,
+                                a_over,
+                            );
+                        }
+                    }
                 }
                 if let Some(writer) = slot.vcam_writer.as_ref() {
                     writer.heartbeat();
@@ -1798,7 +1906,9 @@ impl ProMirrorApp {
                 slot.dec_ms_sum = 0.0;
                 slot.gpu_ms_sum = 0.0;
                 slot.e2e_ms_sum = 0.0;
+                slot.e2e_max_ms = 0.0;
                 slot.capture_to_decode_ms_sum = 0.0;
+                slot.present_dts_ms.clear();
                 slot.last_stat_tick = Instant::now();
                 if slot.state.toast_text.is_some()
                     || matches!(slot.state.page, ScreenPage::Settings(_))
