@@ -1,0 +1,18 @@
+[package]
+name = "promirror-engine-x64"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ProMirror-Engine"
+path = "src/main.rs"
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+promirror-media = { path = "../promirror-media" }
+promirror-vcam = { path = "../promirror-vcam" }
+promirror-audio = { path = "../promirror-audio" }
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "promirror-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ProMirror-Rust"
+path = "src/main.rs"
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+promirror-media = { path = "../promirror-media" }
+promirror-audio = { path = "../promirror-audio" }
+promirror-vcam = { path = "../promirror-vcam" }
+egui = "0.29"
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+windows.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

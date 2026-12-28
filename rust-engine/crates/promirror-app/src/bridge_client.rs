@@ -1,0 +1,480 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Mutex};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub enum BridgeEvent {
+    Ready {
+        airplay: bool,
+        usb: bool,
+    },
+    AirplayStatus {
+        ok: bool,
+        code: i32,
+        name: String,
+    },
+    AirplayConnect {
+        id: u64,
+        connected: bool,
+        connect_type: i32,
+        name: String,
+    },
+    AirplayWindow {
+        id: u64,
+        w: u32,
+        h: u32,
+        ipad: i32,
+        model: String,
+    },
+    StreamOpen {
+        stream_id: u32,
+        via_usb: bool,
+    },
+    StreamClose {
+        stream_id: u32,
+    },
+    StreamRot {
+        stream_id: u32,
+        rot: i32,
+    },
+    UsbState {
+        code: i32,
+    },
+    UsbDriverInfo {
+        driver_ok: bool,
+        trusted: bool,
+    },
+    UsbWindow {
+        w: u32,
+        h: u32,
+        ipad: i32,
+        model: String,
+        name: String,
+    },
+}
+
+pub struct BridgeClient {
+    child: Option<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    job: HANDLE,
+    pub events: mpsc::Receiver<BridgeEvent>,
+}
+
+impl BridgeClient {
+    pub fn spawn(
+        session: &str,
+        airplay_name: &str,
+        quality: i32,
+        enable_airplay: bool,
+    ) -> Result<Self, String> {
+        let bridge_exe = resolve_bridge_exe()?;
+        let native_dir = resolve_native_dir(&bridge_exe);
+
+        let mut cmd = Command::new(&bridge_exe);
+        cmd.arg("--session")
+            .arg(session)
+            .arg("--native-dir")
+            .arg(&native_dir)
+            .arg("--name")
+            .arg(airplay_name)
+            .arg("--quality")
+            .arg(quality.to_string())
+            .arg("--host-pid")
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if !enable_airplay {
+            cmd.arg("--no-airplay");
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {}: {e}", bridge_exe.display()))?;
+
+        // Attach to a Kill-On-Close Job Object so the 32-bit bridge NEVER lingers if UI exits.
+        let job = unsafe {
+            let h_job = CreateJobObjectW(None, PCWSTR::null()).unwrap_or(HANDLE(std::ptr::null_mut()));
+            if !h_job.0.is_null() {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    h_job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let proc_handle = HANDLE(child.as_raw_handle());
+                let _ = AssignProcessToJobObject(h_job, proc_handle);
+            }
+            h_job
+        };
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+
+        if let Some(out) = stdout {
+            let _ = std::thread::Builder::new()
+                .name("bridge-stdout".into())
+                .spawn(move || {
+                    let reader = BufReader::new(out);
+                    for line in reader.lines().flatten() {
+                        if let Some(ev) = parse_event_line(&line) {
+                            let _ = tx.send(ev);
+                        }
+                    }
+                });
+        }
+
+        Ok(Self {
+            child: Some(child),
+            stdin: Mutex::new(stdin),
+            job,
+            events: rx,
+        })
+    }
+
+    pub fn send_cmd(&self, cmd: &str) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            if let Some(ref mut s) = *guard {
+                let _ = writeln!(s, "{cmd}");
+                let _ = s.flush();
+            }
+        }
+    }
+
+    pub fn disconnect(&self) {
+        self.send_cmd("disconnect");
+    }
+
+    pub fn disconnect_id(&self, id: u64) {
+        self.send_cmd(&format!("disconnect:{id}"));
+    }
+
+    pub fn set_audio_focus(&self, audio_id: u32) {
+        self.send_cmd(&format!("audio_focus:{audio_id}"));
+    }
+
+    pub fn set_quality(&self, quality: i32) {
+        self.send_cmd(&format!("quality:{quality}"));
+    }
+
+    pub fn restart_airplay(&self, new_name: &str) {
+        self.send_cmd(&format!("restart:{new_name}"));
+    }
+
+    pub fn restart_usb(&self) {
+        self.send_cmd("usb_restart");
+    }
+
+    pub fn check_usb_driver(&self) {
+        self.send_cmd("usb_check_driver");
+    }
+}
+
+/// Launches `ProMirror-Driver.exe` with UAC Admin elevation (`runas`, hidden window)
+/// and waits until it finishes.
+pub fn run_wxusb_driver_installer() -> Result<u32, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let maker = exe_dir.join("ProMirror-Driver.exe");
+    if !maker.is_file() {
+        return Err(format!(
+            "Không tìm thấy ProMirror-Driver.exe trong thư mục {}",
+            exe_dir.display()
+        ));
+    }
+    run_elevated_hidden(&maker.to_string_lossy(), "", &exe_dir)
+}
+
+/// Registers all 4 ProMirror Virtual Cameras (`ProMirror Video` .. `ProMirror Video 4`)
+/// via elevated `regsvr32.exe /s promirror_vcam.dll`.
+pub fn register_vcam_4slots_admin() -> Result<u32, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dll = exe_dir.join("promirror_vcam.dll");
+    if !dll.is_file() {
+        return Err(format!(
+            "Không tìm thấy promirror_vcam.dll trong thư mục {}",
+            exe_dir.display()
+        ));
+    }
+    let params = format!("/s \"{}\"", dll.display());
+    run_elevated_hidden("regsvr32.exe", &params, &exe_dir)
+}
+
+fn run_elevated_hidden(file: &str, params: &str, work_dir: &Path) -> Result<u32, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let verb_w = wide("runas");
+    let file_w = wide(file);
+    let params_w = wide(params);
+    let dir_w = wide(&work_dir.to_string_lossy());
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+
+    let mut sei = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lp_verb: verb_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params_w.as_ptr()
+        },
+        lp_directory: dir_w.as_ptr(),
+        n_show: SW_HIDE,
+        h_inst_app: std::ptr::null_mut(),
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: std::ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: std::ptr::null_mut(),
+        h_process: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        if ShellExecuteExW(&mut sei) == 0 {
+            return Err("Người dùng đã hủy quyền Admin (UAC).".into());
+        }
+        let mut exit_code: u32 = 0;
+        if !sei.h_process.is_null() {
+            let h = HANDLE(sei.h_process);
+            WaitForSingleObject(h, INFINITE);
+            let _ = GetExitCodeProcess(h, &mut exit_code);
+            let _ = CloseHandle(h);
+        }
+        Ok(exit_code)
+    }
+}
+
+impl Drop for BridgeClient {
+    fn drop(&mut self) {
+        self.send_cmd("quit");
+        if let Ok(mut guard) = self.stdin.lock() {
+            *guard = None;
+        }
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if !self.job.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.job);
+            }
+        }
+    }
+}
+
+fn resolve_bridge_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let direct = dir.join("promirror-bridge-x86.exe");
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let mut cur = Some(dir.to_path_buf());
+    for _ in 0..6 {
+        if let Some(d) = cur {
+            let cand = d
+                .join("target")
+                .join("i686-pc-windows-msvc")
+                .join("release")
+                .join("promirror-bridge-x86.exe");
+            if cand.is_file() {
+                return Ok(cand);
+            }
+            cur = d.parent().map(|p| p.to_path_buf());
+        }
+    }
+    Err("promirror-bridge-x86.exe not found next to app or in rust-engine/target".into())
+}
+
+fn resolve_native_dir(bridge_exe: &Path) -> PathBuf {
+    if let Some(dir) = bridge_exe.parent() {
+        if dir.join("libairplay.dll").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("libairplay.dll").is_file() {
+                return dir.to_path_buf();
+            }
+            let mut cur = Some(dir.to_path_buf());
+            for _ in 0..8 {
+                if let Some(d) = cur {
+                    let cand = d.join("native-core");
+                    if cand.join("libairplay.dll").is_file() {
+                        return cand;
+                    }
+                    cur = d.parent().map(|p| p.to_path_buf());
+                }
+            }
+        }
+    }
+    PathBuf::from(r"D:\App\ProMirror\native-core")
+}
+
+// Zero-dependency flat JSON field extractors (our bridge emits clean flat JSON objects).
+fn json_str<'a>(line: &'a str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn json_u64(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+fn json_i64(line: &str, key: &str) -> Option<i64> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '-')
+        .unwrap_or(rest.len());
+    rest[..end].parse::<i64>().ok()
+}
+
+fn json_bool(line: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_event_line(line: &str) -> Option<BridgeEvent> {
+    let ev = json_str(line, "ev")?;
+    match ev.as_str() {
+        "ready" => Some(BridgeEvent::Ready {
+            airplay: json_bool(line, "airplay").unwrap_or(false),
+            usb: json_bool(line, "usb").unwrap_or(false),
+        }),
+        "airplay_status" => Some(BridgeEvent::AirplayStatus {
+            ok: json_bool(line, "ok").unwrap_or(false),
+            code: json_i64(line, "code").unwrap_or(-1) as i32,
+            name: json_str(line, "name").unwrap_or_default(),
+        }),
+        "airplay_connect" => Some(BridgeEvent::AirplayConnect {
+            id: json_u64(line, "id").unwrap_or(0),
+            connected: json_bool(line, "connected").unwrap_or(false),
+            connect_type: json_i64(line, "type").unwrap_or(1) as i32,
+            name: json_str(line, "name").unwrap_or_default(),
+        }),
+        "airplay_window" => Some(BridgeEvent::AirplayWindow {
+            id: json_u64(line, "id").unwrap_or(0),
+            w: json_i64(line, "w").unwrap_or(0).max(0) as u32,
+            h: json_i64(line, "h").unwrap_or(0).max(0) as u32,
+            ipad: json_i64(line, "ipad").unwrap_or(0) as i32,
+            model: json_str(line, "model").unwrap_or_default(),
+        }),
+        "stream_open" => Some(BridgeEvent::StreamOpen {
+            stream_id: json_i64(line, "stream_id").unwrap_or(0).max(0) as u32,
+            via_usb: json_str(line, "via").map(|v| v == "usb").unwrap_or(false),
+        }),
+        "stream_close" => Some(BridgeEvent::StreamClose {
+            stream_id: json_i64(line, "stream_id").unwrap_or(0).max(0) as u32,
+        }),
+        "stream_rot" => Some(BridgeEvent::StreamRot {
+            stream_id: json_i64(line, "stream_id").unwrap_or(0).max(0) as u32,
+            rot: json_i64(line, "rot").unwrap_or(0) as i32,
+        }),
+        "usb_state" => Some(BridgeEvent::UsbState {
+            code: json_i64(line, "code").unwrap_or(0) as i32,
+        }),
+        "usb_driver_info" => Some(BridgeEvent::UsbDriverInfo {
+            driver_ok: json_bool(line, "driver_ok").unwrap_or(false),
+            trusted: json_bool(line, "trusted").unwrap_or(false),
+        }),
+        "usb_window" => Some(BridgeEvent::UsbWindow {
+            w: json_i64(line, "w").unwrap_or(0).max(0) as u32,
+            h: json_i64(line, "h").unwrap_or(0).max(0) as u32,
+            ipad: json_i64(line, "ipad").unwrap_or(0) as i32,
+            model: json_str(line, "model").unwrap_or_default(),
+            name: json_str(line, "name").unwrap_or_default(),
+        }),
+        _ => None,
+    }
+}

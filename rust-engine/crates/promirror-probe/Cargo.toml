@@ -1,0 +1,9 @@
+[package]
+name = "promirror-probe"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

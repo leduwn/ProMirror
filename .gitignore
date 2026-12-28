@@ -1,0 +1,46 @@
+# ==============================================================================
+# ProMirror Pure Rust — Clean Source Repository .gitignore
+# ==============================================================================
+
+# Build artifacts & compiled binaries
+/rust-engine/target/
+**/target/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.res
+*.msi
+*.zip
+*.7z
+*.log
+*.bak
+*.old
+*.h264
+
+# Legacy C# codebase, old archives, staging & runtime distributions (kept local only)
+/archive/
+/dist/
+/native-core/
+/src/
+/test/
+/tools/
+/docs/superpowers/baseline/
+/installer/app/
+/installer/app_rust/
+/installer/dependencies/
+/installer/output/
+/installer/ProMirror_Setup.iss
+/items_dump.json
+/fix_network_and_firewall.bat
+/test_run.ps1
+/AUDIT-2026-11-19.md
+/rust-engine/scripts/stage-hybrid-promirror.ps1
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

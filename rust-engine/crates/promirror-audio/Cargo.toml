@@ -1,0 +1,15 @@
+[package]
+name = "promirror-audio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "promirror-audio-cli"
+path = "src/bin/audio_cli.rs"
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

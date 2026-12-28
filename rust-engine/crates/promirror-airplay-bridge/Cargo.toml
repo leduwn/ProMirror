@@ -1,0 +1,18 @@
+[package]
+name = "promirror-airplay-bridge"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "promirror_airplay_hook"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "promirror-bridge-x86"
+path = "src/main.rs"
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+windows.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

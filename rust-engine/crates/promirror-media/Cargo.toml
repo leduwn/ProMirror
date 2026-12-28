@@ -1,0 +1,15 @@
+[package]
+name = "promirror-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "promirror-preview"
+path = "src/bin/preview_cli.rs"

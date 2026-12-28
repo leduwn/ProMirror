@@ -1,0 +1,19 @@
+[package]
+name = "promirror-vcam"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "promirror_vcam"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "promirror-vcam-host"
+path = "src/bin/vcam_host.rs"
+
+[dependencies]
+promirror-ipc = { path = "../promirror-ipc" }
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
