@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-airplay"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "aes",
  "ctr",
@@ -1345,12 +1345,13 @@ dependencies = [
  "rand_core",
  "sha2",
  "tracing",
+ "windows",
  "x25519-dalek",
 ]
 
 [[package]]
 name = "promirror-airplay-bridge"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-ipc",
  "tracing",
@@ -1360,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-app"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "egui",
  "image",
@@ -1376,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-audio"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-ipc",
  "tracing",
@@ -1387,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-engine-x64"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-audio",
  "promirror-ipc",
@@ -1401,14 +1402,14 @@ dependencies = [
 
 [[package]]
 name = "promirror-ipc"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "promirror-media"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-ipc",
  "tracing",
@@ -1419,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-probe"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-ipc",
  "tracing",
@@ -1428,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-vcam"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "promirror-ipc",
  "tracing",
