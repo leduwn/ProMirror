@@ -1,0 +1,383 @@
+//! Transport-agnostic QuickTime CMIO USB session state machine (`FUN_10029b70`,
+//! `FUN_1002ad20`, `FUN_1002a7d0`, `FUN_10029420`).
+
+use std::time::{Duration, Instant};
+
+use crate::cm_types::{fourcc, AudioStreamBasicDescription, CmTime};
+use crate::fdsc::{FormatDescription, VideoFormatDescription};
+use crate::packets::{
+    build_asyn_hpa0, build_asyn_hpa1, build_asyn_hpd0, build_asyn_hpd1, build_asyn_need,
+    build_ping, build_reply_afmt_ok, build_reply_clock_ref, build_reply_skew, build_reply_time,
+    build_reply_u32_zero, decode_packet, AsynPacket, CmioFramer, CmioPacket, SyncPacket,
+};
+use crate::sbuf::ScreenRotation;
+use crate::Result;
+
+/// Abstraction over a USB Bulk IN/OUT pipe so [`CmioSession`] runs identically on real
+/// 64-bit Windows USB hardware and deterministic in-memory loopback tests.
+pub trait UsbTransport {
+    /// Read up to `buf.len()` bytes from the Bulk IN endpoint.
+    /// Return `Ok(0)` on read timeout (non-fatal idle tick).
+    fn bulk_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize>;
+
+    /// Write the full packet `data` to the Bulk OUT endpoint.
+    fn bulk_write(&mut self, data: &[u8], timeout: Duration) -> Result<()>;
+}
+
+/// Configuration for a QuickTime CMIO USB mirroring session.
+#[derive(Debug, Clone)]
+pub struct CmioConfig {
+    /// Advertised display width in `hpd1` (default `2560.0`, `DAT_10060e80`).
+    pub display_width: f64,
+    /// Advertised display height in `hpd1` (default `1440.0`, `DAT_10060e78`).
+    pub display_height: f64,
+    /// Audio format advertised in `hpa1` (default 48 kHz 16-bit stereo LPCM).
+    pub audio_format: AudioStreamBasicDescription,
+    /// Bulk I/O timeout per read/write call (default 200 ms, matching `FUN_1001db30`).
+    pub io_timeout: Duration,
+}
+
+impl Default for CmioConfig {
+    fn default() -> Self {
+        Self {
+            display_width: 2560.0,
+            display_height: 1440.0,
+            audio_format: AudioStreamBasicDescription::default_lpcm_48k(),
+            io_timeout: Duration::from_millis(200),
+        }
+    }
+}
+
+/// High-level events produced by [`CmioSession`] for the media / D3D11VA / WASAPI pipeline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CmioEvent {
+    /// Video dimensions or SPS/PPS changed (from `feed` `fdsc`).
+    VideoFormatChanged {
+        width: u32,
+        height: u32,
+        codec: u32,
+        sps_pps_annex_b: Vec<u8>,
+    },
+    /// Decoded H.264 Annex-B video access unit (with SPS/PPS prepended on IDR frames).
+    VideoFrame {
+        annex_b: Vec<u8>,
+        pts_us: u64,
+        is_keyframe: bool,
+        rotation: Option<ScreenRotation>,
+    },
+    /// Audio format update (typically 48 kHz, 2ch, 16-bit LPCM).
+    AudioFormatChanged(AudioStreamBasicDescription),
+    /// Raw LPCM audio samples (`eat!` `sdat`).
+    AudioPcm {
+        pcm_bytes: Vec<u8>,
+        pts_us: u64,
+        sample_rate: u32,
+        channels: u16,
+    },
+    /// Device requested stream stop (`SYNC/stop`).
+    DeviceStopped,
+}
+
+/// Monotonic CoreMedia host clock (`FUN_10020bc0` / `FUN_10020ac0`).
+#[derive(Debug, Clone)]
+pub struct CmioClock {
+    pub local_ref: u64,
+    pub device_ref: u64,
+    pub timescale: u32,
+    pub start: Instant,
+    pub skew_hz: f64,
+}
+
+impl CmioClock {
+    pub fn new(local_ref: u64, device_ref: u64) -> Self {
+        Self {
+            local_ref,
+            device_ref,
+            timescale: 1_000_000_000,
+            start: Instant::now(),
+            skew_hz: 48_000.0,
+        }
+    }
+
+    pub fn current_time(&self) -> CmTime {
+        let elapsed_ns = self.start.elapsed().as_nanos() as i64;
+        CmTime::new(elapsed_ns, self.timescale, CmTime::FLAG_VALID, 0)
+    }
+}
+
+/// Stateful QuickTime CMIO USB protocol session.
+pub struct CmioSession<T: UsbTransport> {
+    transport: T,
+    config: CmioConfig,
+    framer: CmioFramer,
+    read_buf: Vec<u8>,
+
+    audio_clock: Option<CmioClock>,
+    device_clock: Option<CmioClock>,
+    video_clock_ref: Option<u64>,
+
+    cached_video_fmt: Option<VideoFormatDescription>,
+    cached_video_params: Option<Vec<u8>>,
+    cached_audio_fmt: AudioStreamBasicDescription,
+
+    video_frames: u64,
+    audio_frames: u64,
+    stopped: bool,
+}
+
+impl<T: UsbTransport> CmioSession<T> {
+    pub fn new(transport: T, config: CmioConfig) -> Self {
+        let cached_audio_fmt = config.audio_format;
+        Self {
+            transport,
+            config,
+            framer: CmioFramer::new(),
+            read_buf: vec![0u8; 65_536],
+            audio_clock: None,
+            device_clock: None,
+            video_clock_ref: None,
+            cached_video_fmt: None,
+            cached_video_params: None,
+            cached_audio_fmt,
+            video_frames: 0,
+            audio_frames: 0,
+            stopped: false,
+        }
+    }
+
+    /// Initiate the QuickTime CMIO USB stream by sending the initial 16-byte `PING`
+    /// (`FUN_1001db30` line 24136).
+    pub fn start(&mut self) -> Result<()> {
+        let ping = build_ping();
+        self.transport.bulk_write(&ping, self.config.io_timeout)
+    }
+
+    /// Perform one Bulk IN read + drain and process every complete CMIO packet,
+    /// automatically sending protocol replies (`PING`, `rply`, `hpd1`, `hpa1`, `need`)
+    /// and returning any resulting media events.
+    pub fn poll_once(&mut self) -> Result<Vec<CmioEvent>> {
+        let n = self
+            .transport
+            .bulk_read(&mut self.read_buf, self.config.io_timeout)?;
+        if n > 0 {
+            self.framer.push(&self.read_buf[..n]);
+        }
+        let mut events = Vec::new();
+        while let Some(raw) = self.framer.next_packet()? {
+            let pkt = decode_packet(&raw)?;
+            self.handle_packet(pkt, &mut events)?;
+        }
+        Ok(events)
+    }
+
+    /// Gracefully stop mirroring on the iOS device (`FUN_10029420`: sends `hpa0`, then `hpd0` twice).
+    pub fn stop(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        if let Some(audio_clk) = &self.audio_clock {
+            let hpa0 = build_asyn_hpa0(audio_clk.device_ref);
+            let _ = self.transport.bulk_write(&hpa0, self.config.io_timeout);
+        }
+        let hpd0 = build_asyn_hpd0();
+        let _ = self.transport.bulk_write(&hpd0, self.config.io_timeout);
+        let _ = self.transport.bulk_write(&hpd0, self.config.io_timeout);
+        Ok(())
+    }
+
+    pub fn video_frame_count(&self) -> u64 {
+        self.video_frames
+    }
+
+    pub fn audio_frame_count(&self) -> u64 {
+        self.audio_frames
+    }
+
+    pub fn transport_ref(&self) -> &T {
+        &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
+    fn handle_packet(&mut self, pkt: CmioPacket, events: &mut Vec<CmioEvent>) -> Result<()> {
+        match pkt {
+            CmioPacket::Ping { .. } => {
+                let echo = build_ping();
+                self.transport.bulk_write(&echo, self.config.io_timeout)?;
+            }
+            CmioPacket::Sync(sync) => self.handle_sync(sync, events)?,
+            CmioPacket::Asyn(asyn) => self.handle_asyn(asyn, events)?,
+            CmioPacket::Unknown { magic, .. } => {
+                tracing::debug!("ignoring unknown CMIO packet 0x{magic:08X}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle all 8 verified `SYNC` sub-types (`FUN_1002ad20`).
+    fn handle_sync(&mut self, sync: SyncPacket, events: &mut Vec<CmioEvent>) -> Result<()> {
+        let timeout = self.config.io_timeout;
+        match sync.sub_magic {
+            fourcc::GO => {
+                let reply = build_reply_u32_zero(sync.correlation_id);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::CWPA => {
+                // Exact verified sequence from FUN_1002ad20 (lines 33280-33308):
+                // 1) hpd1 -> 2) rply(dev_clock + 1000) -> 3) hpd1 -> 4) hpa1(dev_clock)
+                let local_audio_ref = sync.clock_ref.wrapping_add(1000);
+                self.audio_clock = Some(CmioClock::new(local_audio_ref, sync.clock_ref));
+
+                let hpd1 = build_asyn_hpd1(self.config.display_width, self.config.display_height);
+                let reply = build_reply_clock_ref(sync.correlation_id, local_audio_ref);
+                let hpa1 = build_asyn_hpa1(sync.clock_ref, self.config.audio_format);
+
+                self.transport.bulk_write(&hpd1, timeout)?;
+                self.transport.bulk_write(&reply, timeout)?;
+                self.transport.bulk_write(&hpd1, timeout)?;
+                self.transport.bulk_write(&hpa1, timeout)?;
+            }
+            fourcc::CLOK => {
+                let local_ref = sync.clock_ref.wrapping_add(0x1_0000);
+                self.device_clock = Some(CmioClock::new(local_ref, sync.clock_ref));
+                let reply = build_reply_clock_ref(sync.correlation_id, local_ref);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::CVRP => {
+                // Create Video Recording Pipeline: send initial `need`, then reply with clock+0x1000AF.
+                self.video_clock_ref = Some(sync.clock_ref);
+                let need = build_asyn_need(sync.clock_ref);
+                self.transport.bulk_write(&need, timeout)?;
+                let reply = build_reply_clock_ref(
+                    sync.correlation_id,
+                    sync.clock_ref.wrapping_add(0x10_00AF),
+                );
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::AFMT => {
+                let reply = build_reply_afmt_ok(sync.correlation_id);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::TIME => {
+                let now = self
+                    .find_clock(sync.clock_ref)
+                    .map(CmioClock::current_time)
+                    .unwrap_or_else(|| CmTime::valid_nanos(0));
+                let reply = build_reply_time(sync.correlation_id, now);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::SKEW => {
+                let skew = self
+                    .find_clock(sync.clock_ref)
+                    .map(|c| c.skew_hz)
+                    .unwrap_or(48_000.0);
+                let reply = build_reply_skew(sync.correlation_id, skew);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+            fourcc::STOP => {
+                let reply = build_reply_u32_zero(sync.correlation_id);
+                self.transport.bulk_write(&reply, timeout)?;
+                self.stopped = true;
+                events.push(CmioEvent::DeviceStopped);
+            }
+            other => {
+                tracing::debug!(
+                    "unhandled SYNC sub-magic 0x{other:08X}, sending zero reply for corr_id={}",
+                    sync.correlation_id
+                );
+                let reply = build_reply_u32_zero(sync.correlation_id);
+                self.transport.bulk_write(&reply, timeout)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle inbound `ASYN` sub-types (`FUN_1002a7d0`).
+    fn handle_asyn(&mut self, asyn: AsynPacket, events: &mut Vec<CmioEvent>) -> Result<()> {
+        match asyn.sub_magic {
+            fourcc::FEED => {
+                let sbuf = asyn.parse_sample_buffer()?;
+
+                // Always request the next video frame immediately (`need` ack, FUN_1002a7d0 line 33060)
+                let need_ref = self.video_clock_ref.unwrap_or(asyn.clock_ref);
+                let need = build_asyn_need(need_ref);
+                self.transport.bulk_write(&need, self.config.io_timeout)?;
+
+                if let Some(FormatDescription::Video(vfmt)) = &sbuf.format_desc {
+                    let params = vfmt.to_annex_b_params();
+                    let changed = self.cached_video_fmt.as_ref() != Some(vfmt);
+                    self.cached_video_fmt = Some(vfmt.clone());
+                    self.cached_video_params = Some(params.clone());
+                    if changed {
+                        events.push(CmioEvent::VideoFormatChanged {
+                            width: vfmt.width,
+                            height: vfmt.height,
+                            codec: vfmt.codec,
+                            sps_pps_annex_b: params,
+                        });
+                    }
+                }
+
+                if !sbuf.sample_data.is_empty() {
+                    let (annex_b, is_keyframe) =
+                        sbuf.video_to_annex_b(self.cached_video_params.as_deref())?;
+                    if !annex_b.is_empty() {
+                        self.video_frames += 1;
+                        events.push(CmioEvent::VideoFrame {
+                            annex_b,
+                            pts_us: sbuf.output_presentation_ts.to_micros(),
+                            is_keyframe,
+                            rotation: sbuf.rotation,
+                        });
+                    }
+                }
+            }
+            fourcc::EAT => {
+                let sbuf = asyn.parse_sample_buffer()?;
+                if let Some(FormatDescription::Audio(afmt)) = &sbuf.format_desc {
+                    if self.cached_audio_fmt != afmt.asbd {
+                        self.cached_audio_fmt = afmt.asbd;
+                        events.push(CmioEvent::AudioFormatChanged(afmt.asbd));
+                    }
+                }
+                if !sbuf.sample_data.is_empty() {
+                    self.audio_frames += 1;
+                    events.push(CmioEvent::AudioPcm {
+                        pcm_bytes: sbuf.sample_data,
+                        pts_us: sbuf.output_presentation_ts.to_micros(),
+                        sample_rate: self.cached_audio_fmt.sample_rate.round() as u32,
+                        channels: self.cached_audio_fmt.channels_per_frame as u16,
+                    });
+                }
+            }
+            fourcc::SPRP | fourcc::RELS | fourcc::SRAT | fourcc::TBAS | fourcc::TJMP => {
+                tracing::trace!(
+                    "received CMIO clock/property notification 0x{:08X} for clock 0x{:X}",
+                    asyn.sub_magic,
+                    asyn.clock_ref
+                );
+            }
+            other => {
+                tracing::debug!("ignoring unknown ASYN sub-magic 0x{other:08X}");
+            }
+        }
+        Ok(())
+    }
+
+    fn find_clock(&self, clock_ref: u64) -> Option<&CmioClock> {
+        if let Some(c) = &self.audio_clock {
+            if c.local_ref == clock_ref || c.device_ref == clock_ref {
+                return Some(c);
+            }
+        }
+        if let Some(c) = &self.device_clock {
+            if c.local_ref == clock_ref || c.device_ref == clock_ref {
+                return Some(c);
+            }
+        }
+        self.audio_clock.as_ref().or(self.device_clock.as_ref())
+    }
+}
