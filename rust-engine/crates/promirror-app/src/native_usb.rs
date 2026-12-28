@@ -124,6 +124,8 @@ fn native_usb_worker(
 ) {
     let mut last_driver_ok: Option<bool> = None;
     let mut cooldown_until: Option<Instant> = None;
+    let mut stuck_serial: Option<String> = None;
+    let mut startup_failures: (String, u32) = (String::new(), 0);
 
     while !stop.load(Ordering::Acquire) {
         // Drain pending commands while idle
@@ -132,6 +134,8 @@ fn native_usb_worker(
             match cmd {
                 UsbCmd::Restart => {
                     cooldown_until = None;
+                    stuck_serial = None;
+                    startup_failures.1 = 0;
                 }
                 UsbCmd::CheckDriver => {
                     force_check_driver = true;
@@ -178,8 +182,23 @@ fn native_usb_worker(
 
         if devs.is_empty() {
             cooldown_until = None;
+            if stuck_serial.take().is_some() {
+                startup_failures.1 = 0;
+                emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 24 });
+            }
             thread::sleep(Duration::from_millis(500));
             continue;
+        }
+
+        let current_serial = devs[0].info.serial_number.clone();
+        if stuck_serial.as_deref() == Some(current_serial.as_str()) {
+            // Keep showing the diagnostic guidance calmly until cable is replugged or user clicks Retry.
+            thread::sleep(Duration::from_millis(350));
+            continue;
+        }
+        if startup_failures.0 != current_serial {
+            startup_failures = (current_serial.clone(), 0);
+            stuck_serial = None;
         }
 
         if let Some(until) = cooldown_until {
@@ -192,9 +211,10 @@ fn native_usb_worker(
 
         // Found an Apple iOS device on libusb0 -> start QuickTime CMIO session!
         tracing::info!(
-            serial = %devs[0].info.serial_number,
+            serial = %current_serial,
             cfgs = devs[0].num_configurations,
             qt_ready = devs[0].info.has_qt_interface,
+            attempt = startup_failures.1 + 1,
             "native 64-bit USB detected Apple iOS device"
         );
         emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 1 });
@@ -208,11 +228,21 @@ fn native_usb_worker(
             }
         };
 
+        // On second attempt for the same phone, cycle USB config (3 -> 5 + 0x40/0x52) to clear stale QT state.
+        if startup_failures.1 == 1 {
+            tracing::info!(serial = %current_serial, "retrying with USB config cycle 3 -> 5");
+            let _ = transport.cycle_usb_config();
+        }
+
         emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 3 });
 
         // Authenticate trusted Lockdown TLS session via Pure-Rust usbmux + rustls.
+        let mut dev_mode: Option<bool> = None;
+        let mut dev_locked: Option<bool> = None;
         let (dev_name, dev_model) = match transport.unlock_cmio_via_lockdown() {
             Ok(info) => {
+                dev_mode = info.developer_mode;
+                dev_locked = info.password_protected;
                 let name = info
                     .device_name
                     .unwrap_or_else(|| "iPhone (USB)".to_string());
@@ -221,6 +251,9 @@ fn native_usb_worker(
                     name = %name,
                     model = %model,
                     ios = ?info.product_version,
+                    dev_mode = ?dev_mode,
+                    locked = ?dev_locked,
+                    trusted = ?info.trusted_host_attached,
                     "native USB Lockdown TLS authenticated"
                 );
                 emit(
@@ -241,6 +274,11 @@ fn native_usb_worker(
                     || msg.contains("PairingDialogResponsePending")
                 {
                     emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 21 });
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                if msg.contains("PasswordProtected") {
+                    emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 26 });
                     thread::sleep(Duration::from_secs(2));
                     continue;
                 }
@@ -364,6 +402,8 @@ fn native_usb_worker(
                             } => {
                                 if !got_first_video {
                                     got_first_video = true;
+                                    startup_failures.1 = 0;
+                                    stuck_serial = None;
                                     emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 10 });
                                 }
                                 if let Some(rot) = rotation {
@@ -454,6 +494,32 @@ fn native_usb_worker(
         let _ = session.stop();
         drop(decode_stream);
         emit(&ev_tx, &proxy, BridgeEvent::StreamClose { stream_id });
+
+        if !got_first_video && idle_reconnect && !user_disconnected {
+            startup_failures.1 = startup_failures.1.saturating_add(1);
+            if startup_failures.1 >= 2 {
+                let diag_code = if dev_locked == Some(true) {
+                    26
+                } else if dev_mode == Some(false) {
+                    27
+                } else {
+                    28
+                };
+                tracing::warn!(
+                    serial = %current_serial,
+                    dev_mode = ?dev_mode,
+                    locked = ?dev_locked,
+                    diag_code,
+                    "native USB CMIO did not respond after recovery retry"
+                );
+                stuck_serial = Some(current_serial);
+                emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: diag_code });
+                continue;
+            }
+            thread::sleep(Duration::from_millis(350));
+            continue;
+        }
+
         emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 24 });
 
         if user_disconnected {

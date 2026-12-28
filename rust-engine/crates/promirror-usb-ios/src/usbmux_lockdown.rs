@@ -49,8 +49,9 @@ pub struct LockdownPairRecord {
 }
 
 impl LockdownPairRecord {
-    /// Locate and parse the XML pair record for `udid` in Apple's Windows Lockdown directory.
-    pub fn load_for_udid(udid: &str) -> Result<Self> {
+    /// Locate and parse all candidate XML pair records for `udid` in Apple's Windows
+    /// Lockdown directory (sorted newest first so fresh pair records win over stale ones).
+    pub fn load_all_for_udid(udid: &str) -> Result<Vec<Self>> {
         let clean: String = udid
             .trim()
             .trim_end_matches('\0')
@@ -58,7 +59,9 @@ impl LockdownPairRecord {
             .filter(|c| !c.is_whitespace())
             .collect();
         if clean.is_empty() {
-            return Err(UsbIosError::Transport("empty iOS UDID for Lockdown lookup".into()));
+            return Err(UsbIosError::Transport(
+                "empty iOS UDID for Lockdown lookup".into(),
+            ));
         }
 
         let base = PathBuf::from(r"C:\ProgramData\Apple\Lockdown");
@@ -72,6 +75,7 @@ impl LockdownPairRecord {
             candidates.push(base.join(format!("{nodash}.plist")));
         }
 
+        let mut records: Vec<(std::time::SystemTime, Self)> = Vec::new();
         for path in candidates {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 let Some(host_id) = extract_xml_plist_string(&text, "HostID") else {
@@ -94,19 +98,35 @@ impl LockdownPairRecord {
                 let Some(host_key_der) = pem_to_der(&host_key_pem) else {
                     continue;
                 };
-                return Ok(Self {
-                    host_id,
-                    system_buid,
-                    host_cert_der,
-                    host_key_der,
-                    path,
-                });
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                records.push((
+                    mtime,
+                    Self {
+                        host_id,
+                        system_buid,
+                        host_cert_der,
+                        host_key_der,
+                        path,
+                    },
+                ));
             }
         }
 
-        Err(UsbIosError::Transport(format!(
-            "no valid Apple Lockdown pair record found for UDID '{clean}' in C:\\ProgramData\\Apple\\Lockdown"
-        )))
+        records.sort_by(|a, b| b.0.cmp(&a.0));
+        let out: Vec<Self> = records.into_iter().map(|(_, r)| r).collect();
+        if out.is_empty() {
+            return Err(UsbIosError::Transport(format!(
+                "no valid Apple Lockdown pair record found for UDID '{clean}' in C:\\ProgramData\\Apple\\Lockdown"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Locate and parse the newest valid XML pair record for `udid`.
+    pub fn load_for_udid(udid: &str) -> Result<Self> {
+        Ok(Self::load_all_for_udid(udid)?.into_iter().next().unwrap())
     }
 }
 
@@ -212,6 +232,9 @@ pub struct LockdownSessionInfo {
     pub device_name: Option<String>,
     pub product_version: Option<String>,
     pub product_type: Option<String>,
+    pub developer_mode: Option<bool>,
+    pub password_protected: Option<bool>,
+    pub trusted_host_attached: Option<bool>,
 }
 
 const LOCKDOWN_LABEL: &str = "iOSScreenCaptureAssistant";
@@ -376,10 +399,20 @@ impl<T: UsbTransport> UsbMuxClient<T> {
             .map_err(|e| UsbIosError::Transport(format!("rustls ClientConnection failed: {e}")))?;
         let mut tls_stream = StreamOwned::new(conn, self);
 
-        // Query DeviceName, ProductVersion, ProductType over TLS (proves trusted session!)
-        let device_name = tls_lockdown_get_string(&mut tls_stream, "DeviceName").ok();
-        let product_version = tls_lockdown_get_string(&mut tls_stream, "ProductVersion").ok();
-        let product_type = tls_lockdown_get_string(&mut tls_stream, "ProductType").ok();
+        // Query DeviceName, ProductVersion, ProductType & security state over TLS (proves trusted session!)
+        let device_name = tls_lockdown_get_string(&mut tls_stream, None, "DeviceName").ok();
+        let product_version = tls_lockdown_get_string(&mut tls_stream, None, "ProductVersion").ok();
+        let product_type = tls_lockdown_get_string(&mut tls_stream, None, "ProductType").ok();
+        let developer_mode = tls_lockdown_get_bool(
+            &mut tls_stream,
+            Some("com.apple.security.mac.amfi"),
+            "DeveloperModeStatus",
+        )
+        .ok();
+        let password_protected =
+            tls_lockdown_get_bool(&mut tls_stream, None, "PasswordProtected").ok();
+        let trusted_host_attached =
+            tls_lockdown_get_bool(&mut tls_stream, None, "TrustedHostAttached").ok();
 
         // Notice: Do NOT send StopSession/FIN yet — leave the trusted lockdownd session
         // open on iOS (matching libwxaus FUN_100183c0 -> FUN_1001db30) so CoreMediaIO stays unlocked!
@@ -390,6 +423,9 @@ impl<T: UsbTransport> UsbMuxClient<T> {
             device_name,
             product_version,
             product_type,
+            developer_mode,
+            password_protected,
+            trusted_host_attached,
         })
     }
 
@@ -553,11 +589,20 @@ impl<T: UsbTransport> Write for UsbMuxClient<T> {
     }
 }
 
-fn tls_lockdown_get_string<S: Read + Write>(stream: &mut S, key: &str) -> Result<String> {
+fn tls_lockdown_get_xml<S: Read + Write>(
+    stream: &mut S,
+    domain: Option<&str>,
+    key: &str,
+) -> Result<String> {
+    let domain_xml = match domain {
+        Some(d) => format!("<key>Domain</key><string>{d}</string>"),
+        None => String::new(),
+    };
     let req = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
 <plist version=\"1.0\"><dict>\
+{domain_xml}\
 <key>Key</key><string>{key}</string>\
 <key>Label</key><string>{LOCKDOWN_LABEL}</string>\
 <key>Request</key><string>GetValue</string>\
@@ -586,9 +631,40 @@ fn tls_lockdown_get_string<S: Read + Write>(stream: &mut S, key: &str) -> Result
     stream
         .read_exact(&mut resp_buf)
         .map_err(|e| UsbIosError::Transport(format!("TLS read body failed: {e}")))?;
-    let xml = String::from_utf8_lossy(&resp_buf);
+    Ok(String::from_utf8_lossy(&resp_buf).into_owned())
+}
+
+fn tls_lockdown_get_string<S: Read + Write>(
+    stream: &mut S,
+    domain: Option<&str>,
+    key: &str,
+) -> Result<String> {
+    let xml = tls_lockdown_get_xml(stream, domain, key)?;
     extract_xml_plist_string(&xml, "Value")
         .ok_or_else(|| UsbIosError::MalformedData(format!("missing Value for key '{key}'")))
+}
+
+fn tls_lockdown_get_bool<S: Read + Write>(
+    stream: &mut S,
+    domain: Option<&str>,
+    key: &str,
+) -> Result<bool> {
+    let xml = tls_lockdown_get_xml(stream, domain, key)?;
+    let needle = "<key>Value</key>";
+    let start = xml
+        .find(needle)
+        .ok_or_else(|| UsbIosError::MalformedData(format!("missing Value for key '{key}'")))?
+        + needle.len();
+    let rest = xml[start..].trim_start();
+    if rest.starts_with("<true/>") {
+        Ok(true)
+    } else if rest.starts_with("<false/>") {
+        Ok(false)
+    } else {
+        Err(UsbIosError::MalformedData(format!(
+            "non-boolean Value for key '{key}'"
+        )))
+    }
 }
 
 #[cfg(test)]

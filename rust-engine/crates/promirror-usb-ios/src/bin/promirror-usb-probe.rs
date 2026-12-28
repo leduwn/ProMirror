@@ -25,6 +25,9 @@ struct Args {
     activate_only: bool,
     reset_qt: bool,
     dump_usb: bool,
+    claim_qt: bool,
+    post_qt_ctrl: bool,
+    cycle_cfg: bool,
     verbose: bool,
     duration_secs: u64,
     serial: Option<String>,
@@ -69,6 +72,9 @@ fn parse_args() -> Args {
         activate_only: false,
         reset_qt: false,
         dump_usb: false,
+        claim_qt: false,
+        post_qt_ctrl: false,
+        cycle_cfg: false,
         verbose: false,
         duration_secs: 10,
         serial: None,
@@ -85,6 +91,9 @@ fn parse_args() -> Args {
             "--activate-only" => args.activate_only = true,
             "--reset-qt" => args.reset_qt = true,
             "--dump-usb" => args.dump_usb = true,
+            "--claim-qt" => args.claim_qt = true,
+            "--post-qt-ctrl" => args.post_qt_ctrl = true,
+            "--cycle-cfg" => args.cycle_cfg = true,
             "--verbose" | "-v" => args.verbose = true,
             "--duration" | "-d" => {
                 if let Some(v) = raw.get(i + 1) {
@@ -375,16 +384,35 @@ fn main() {
         Backend::Libusb0 => match Libusb0DynamicTransport::open_first_ready(dll, serial, true) {
             Ok(mut t) => {
                 println!("[libusb0 x64] Opened iOS device: {:?}", t.device_info());
+                if args.cycle_cfg {
+                    println!("[qt] Cycling USB config 3 -> 5 + 0x40/0x52...");
+                    println!("[qt] cycle result: {:?}", t.cycle_usb_config());
+                }
                 match t.unlock_cmio_via_lockdown() {
                     Ok(info) => {
                         println!(
-                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?}",
-                            info.device_name, info.product_version, info.product_type, info.session_id
+                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?} dev_mode={:?} locked={:?} trusted={:?}",
+                            info.device_name,
+                            info.product_version,
+                            info.product_type,
+                            info.session_id,
+                            info.developer_mode,
+                            info.password_protected,
+                            info.trusted_host_attached,
                         );
                     }
                     Err(e) => {
                         println!("[lockdown] Warning (continuing anyway): {e}");
                     }
+                }
+                if args.post_qt_ctrl {
+                    println!("[qt] Sending post-lockdown 0x40/0x52 (0, 2)...");
+                    println!("[qt] result: {:?}", t.send_qt_enable_on_open());
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if args.claim_qt {
+                    println!("[qt] Claiming QT interface after lockdown...");
+                    println!("[qt] result: {:?}", t.claim_qt_interface_after_lockdown());
                 }
                 if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
@@ -412,16 +440,35 @@ fn main() {
         Backend::Auto => match Libusb0DynamicTransport::open_first_ready(dll, serial, true) {
             Ok(mut t) => {
                 println!("[libusb0 x64] Opened iOS device: {:?}", t.device_info());
+                if args.cycle_cfg {
+                    println!("[qt] Cycling USB config 3 -> 5 + 0x40/0x52...");
+                    println!("[qt] cycle result: {:?}", t.cycle_usb_config());
+                }
                 match t.unlock_cmio_via_lockdown() {
                     Ok(info) => {
                         println!(
-                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?}",
-                            info.device_name, info.product_version, info.product_type, info.session_id
+                            "[lockdown] TLS Authenticated OK: name={:?} ios={:?} model={:?} sid={:?} dev_mode={:?} locked={:?} trusted={:?}",
+                            info.device_name,
+                            info.product_version,
+                            info.product_type,
+                            info.session_id,
+                            info.developer_mode,
+                            info.password_protected,
+                            info.trusted_host_attached,
                         );
                     }
                     Err(e) => {
                         println!("[lockdown] Warning (continuing anyway): {e}");
                     }
+                }
+                if args.post_qt_ctrl {
+                    println!("[qt] Sending post-lockdown 0x40/0x52 (0, 2)...");
+                    println!("[qt] result: {:?}", t.send_qt_enable_on_open());
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if args.claim_qt {
+                    println!("[qt] Claiming QT interface after lockdown...");
+                    println!("[qt] result: {:?}", t.claim_qt_interface_after_lockdown());
                 }
                 if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");

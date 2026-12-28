@@ -17,8 +17,9 @@ use winit::event_loop::EventLoopProxy;
 const STALE_FRAME: Duration = Duration::from_millis(30);
 const AIRPLAY_MIN_SPACING: Duration = Duration::from_millis(14);
 const AIRPLAY_MAX_HOLD: Duration = Duration::from_millis(14);
-const USB_MIN_SPACING: Duration = Duration::from_millis(12);
-const USB_MAX_HOLD: Duration = Duration::from_millis(7);
+/// USB CMIO frames arrive smoothly paced from iOS hardware; release immediately for <1ms E2E.
+const USB_MIN_SPACING: Duration = Duration::ZERO;
+const USB_MAX_HOLD: Duration = Duration::ZERO;
 const DECODER_STALL: Duration = Duration::from_secs(1);
 const STALLED_VIDEO_PACKETS: u32 = 24;
 
@@ -190,6 +191,9 @@ impl<T> FrameQueue<T> {
     fn deadline(&self, via_usb: bool) -> Option<Instant> {
         let (decoded_at, _) = self.frames.front()?;
         let (spacing, cap) = if via_usb {
+            if USB_MIN_SPACING.is_zero() || USB_MAX_HOLD.is_zero() {
+                return None;
+            }
             (USB_MIN_SPACING, USB_MAX_HOLD)
         } else {
             (AIRPLAY_MIN_SPACING, AIRPLAY_MAX_HOLD)
@@ -696,13 +700,13 @@ mod tests {
     }
 
     #[test]
-    fn usb_burst_respects_its_shorter_hold_limit() {
+    fn usb_releases_immediately_without_artificial_hold() {
         let now = Instant::now();
         let mut q = FrameQueue::default();
         q.push(1, 0.0, now);
         q.push(2, 0.0, now);
-        assert_eq!(q.take(now, true), (Some(1), Some(now + USB_MAX_HOLD)));
-        assert_eq!(q.take(now + USB_MAX_HOLD, true), (Some(2), None));
+        assert_eq!(q.take(now, true), (Some(1), None));
+        assert_eq!(q.take(now, true), (Some(2), None));
         assert_eq!(q.dropped, 0);
     }
 }

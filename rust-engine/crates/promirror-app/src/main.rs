@@ -1527,6 +1527,42 @@ impl ProMirrorApp {
                                 primary.state.usb_state_code = 10;
                             }
                         }
+                        26 => {
+                            if let Some(primary) = self.slots.first_mut() {
+                                primary.state.usb_state_code = code;
+                                if !primary.state.mirroring {
+                                    primary.state.page = ScreenPage::UsbGuide;
+                                    primary.state.usb_stage = UsbGuideStage::ConnectFailed(
+                                        "Màn hình iPhone đang khóa. Hãy mở khóa iPhone rồi bấm Thử kết nối lại USB."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        27 => {
+                            if let Some(primary) = self.slots.first_mut() {
+                                primary.state.usb_state_code = code;
+                                if !primary.state.mirroring {
+                                    primary.state.page = ScreenPage::UsbGuide;
+                                    primary.state.usb_stage = UsbGuideStage::ConnectFailed(
+                                        "iPhone đã nhận kết nối nhưng chưa mở luồng chiếu USB (Chế độ nhà phát triển đang TẮT). Trên iPhone vào Cài đặt → Quyền riêng tư & Bảo mật → bật Chế độ nhà phát triển (Developer Mode), khởi động lại iPhone rồi cắm lại cáp."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                        28 => {
+                            if let Some(primary) = self.slots.first_mut() {
+                                primary.state.usb_state_code = code;
+                                if !primary.state.mirroring {
+                                    primary.state.page = ScreenPage::UsbGuide;
+                                    primary.state.usb_stage = UsbGuideStage::ConnectFailed(
+                                        "iPhone chưa phản hồi luồng hình ảnh USB. Hãy giữ màn hình sáng, rút cáp cắm lại hoặc bấm Thử kết nối lại USB."
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
                         24 => {
                             self.pending_usb = None;
                             if let Some(idx) =

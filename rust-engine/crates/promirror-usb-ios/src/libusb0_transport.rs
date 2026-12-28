@@ -893,7 +893,7 @@ mod win_libusb0 {
                 }
             };
 
-            let pair = LockdownPairRecord::load_for_udid(&self.info.serial_number)?;
+            let pairs = LockdownPairRecord::load_all_for_udid(&self.info.serial_number)?;
 
             unsafe {
                 let _ = (self.api.release_interface)(self.handle, self.interface_num);
@@ -908,16 +908,42 @@ mod win_libusb0 {
                 let _ = (self.api.clear_halt)(self.handle, mux_out as u32);
             }
 
-            let raw = RawEpTransport {
-                api: &self.api,
-                handle: self.handle,
-                ep_in: mux_in,
-                ep_out: mux_out,
+            let mut last_err: Option<UsbIosError> = None;
+            let mut authed: Option<crate::usbmux_lockdown::LockdownSessionInfo> = None;
+            for pair in &pairs {
+                let raw = RawEpTransport {
+                    api: &self.api,
+                    handle: self.handle,
+                    ep_in: mux_in,
+                    ep_out: mux_out,
+                };
+                let mut mux = UsbMuxClient::new(raw);
+                if let Err(e) = mux.handshake_version() {
+                    last_err = Some(e);
+                    continue;
+                }
+                if let Err(e) = mux.tcp_connect(LOCKDOWN_PORT) {
+                    last_err = Some(e);
+                    continue;
+                }
+                match mux.lockdown_authenticate(pair) {
+                    Ok(info) => {
+                        authed = Some(info);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            let info = match authed {
+                Some(i) => i,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        UsbIosError::Transport("lockdownd authentication failed".into())
+                    }));
+                }
             };
-            let mut mux = UsbMuxClient::new(raw);
-            mux.handshake_version()?;
-            mux.tcp_connect(LOCKDOWN_PORT)?;
-            let info = mux.lockdown_authenticate(&pair)?;
 
             // Match libwxaus.dll (FUN_10031520 + FUN_10034c10): keep ONLY Interface 1 claimed,
             // then clear halt on 0x86 & 0x05 and transfer directly like FUN_10034850.
@@ -929,8 +955,81 @@ mod win_libusb0 {
             Ok(info)
         }
 
+        /// Force USB configuration switch (`3` -> `5`) to kick iOS's QuickTime gadget driver.
+        pub fn cycle_usb_config(&self) -> Result<()> {
+            unsafe {
+                let _ = (self.api.release_interface)(self.handle, self.interface_num);
+                let rc3 = (self.api.set_configuration)(self.handle, 3);
+                std::thread::sleep(Duration::from_millis(400));
+                let rc5 = (self.api.set_configuration)(self.handle, 5);
+                std::thread::sleep(Duration::from_millis(400));
+                let rc_ctrl = (self.api.control_msg)(
+                    self.handle,
+                    QT_ENABLE_REQ_TYPE as c_int,
+                    QT_ENABLE_REQUEST as c_int,
+                    QT_ENABLE_VALUE as c_int,
+                    QT_ENABLE_INDEX as c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    QT_ENABLE_TIMEOUT_MS as c_int,
+                );
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = (self.api.claim_interface)(self.handle, self.interface_num);
+                let _ = (self.api.clear_halt)(self.handle, self.ep_in as u32);
+                let _ = (self.api.clear_halt)(self.handle, self.ep_out as u32);
+                if rc5 < 0 {
+                    return Err(UsbIosError::Transport(format!(
+                        "cycle_usb_config rc3={rc3} rc5={rc5} rc_ctrl={rc_ctrl}: {}",
+                        self.api.last_error()
+                    )));
+                }
+            }
+            Ok(())
+        }
+
         pub fn device_info(&self) -> &IosUsbDeviceInfo {
             &self.info
+        }
+
+        /// Re-send `0x40/0x52 (0, 2)` on the open handle (used after `lockdownd` auth).
+        pub fn send_qt_enable_on_open(&self) -> Result<()> {
+            let rc = unsafe {
+                (self.api.control_msg)(
+                    self.handle,
+                    QT_ENABLE_REQ_TYPE as c_int,
+                    QT_ENABLE_REQUEST as c_int,
+                    QT_ENABLE_VALUE as c_int,
+                    QT_ENABLE_INDEX as c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    QT_ENABLE_TIMEOUT_MS as c_int,
+                )
+            };
+            if rc >= 0 {
+                Ok(())
+            } else {
+                Err(UsbIosError::Transport(format!(
+                    "post-lockdown 0x40/0x52 failed ({rc}): {}",
+                    self.api.last_error()
+                )))
+            }
+        }
+
+        /// Explicitly claim the QuickTime interface (`0xFF/0x2A`) after `lockdownd` auth.
+        pub fn claim_qt_interface_after_lockdown(&mut self) -> Result<()> {
+            let qt_if = self.info.qt_interface_number.unwrap_or(2) as c_int;
+            unsafe {
+                let rc = (self.api.claim_interface)(self.handle, qt_if);
+                if rc < 0 {
+                    return Err(UsbIosError::Transport(format!(
+                        "claim_interface({qt_if}) failed ({rc}): {}",
+                        self.api.last_error()
+                    )));
+                }
+                let _ = (self.api.clear_halt)(self.handle, self.ep_in as u32);
+                let _ = (self.api.clear_halt)(self.handle, self.ep_out as u32);
+            }
+            Ok(())
         }
     }
 
