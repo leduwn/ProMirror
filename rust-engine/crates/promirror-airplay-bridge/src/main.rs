@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use promirror_ipc::control::SharedControlBlock;
 use promirror_ipc::protocol::*;
@@ -111,22 +111,30 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win3
 
 static AIRPLAY_UID: OnceLock<String> = OnceLock::new();
 
-fn stable_airplay_uid() -> &'static str {
-    AIRPLAY_UID.get_or_init(generate_guid_31)
+/// Deterministic 31-char UUID derived from PC name + AirPlay display name.
+/// Keeping the same `deviceid` prefix across restarts guarantees iOS updates its
+/// existing AirPlay entry in-place instead of showing a ghost duplicate from mDNS cache.
+fn stable_airplay_uid(server_name: &str) -> &'static str {
+    AIRPLAY_UID.get_or_init(|| deterministic_guid_31(server_name))
 }
 
-fn generate_guid_31() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let x = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let a = ((x >> 96) ^ x) as u32;
-    let b = ((x >> 64) ^ (x >> 16)) as u16;
-    let c = (((x >> 48) as u16) & 0x0FFF) | 0x4000;
-    let d = (((x >> 32) as u16) & 0x3FFF) | 0x8000;
-    let e = (x & 0x0000_FFFF_FFFF_FFFF) as u64;
+fn deterministic_guid_31(server_name: &str) -> String {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    let seed = format!("ProMirror-AirPlay-v2:{host}:{server_name}");
+    // Two independent 64-bit FNV-1a hashes to fill 128 bits deterministically.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, &b) in seed.as_bytes().iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(31));
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let a = (h1 >> 32) as u32;
+    let b = ((h1 >> 16) & 0xFFFF) as u16;
+    let c = ((h1 as u16) & 0x0FFF) | 0x4000;
+    let d = (((h2 >> 48) as u16) & 0x3FFF) | 0x8000;
+    let e = h2 & 0x0000_FFFF_FFFF_FFFF;
     let full = format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}");
     full.chars().take(31).collect()
 }
@@ -762,7 +770,7 @@ unsafe fn start_airplay_server(
         return -1;
     };
     let log_path = std::env::temp_dir().join("ProMirrorRust.AirPlayBridge.log");
-    let uid = stable_airplay_uid();
+    let uid = stable_airplay_uid(server_name);
     let mut mgr: AirplayManagerStruct = std::mem::zeroed();
     copy_wide_str(&mut mgr.m_arc_app_name, server_name);
     copy_wide_str(&mut mgr.m_arc_log_name, &log_path.to_string_lossy());
