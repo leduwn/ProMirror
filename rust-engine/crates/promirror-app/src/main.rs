@@ -2070,7 +2070,8 @@ impl ProMirrorApp {
         }
         if actions.rotate_cw {
             let slot = &mut self.slots[idx];
-            slot.state.user_rotation = (slot.state.user_rotation + 1).rem_euclid(4);
+            // Icon arrow points counter-clockwise (left): shader rotation 1 = 90° CW, 3 = 90° CCW.
+            slot.state.user_rotation = (slot.state.user_rotation + 3).rem_euclid(4);
             slot.sync_view();
             slot.needs_redraw = true;
             self.auto_layout_windows();
