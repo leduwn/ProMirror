@@ -138,6 +138,52 @@ pub fn preserve_timer_and_boost_priority() {
     }
 }
 
+pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE) -> usize {
+    let mut applied = 0usize;
+    if let Ok(ws2) = LoadLibraryA(PCSTR(b"ws2_32.dll\0".as_ptr())) {
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"setsockopt\0".as_ptr())) {
+            let f: FnSetsockopt = std::mem::transmute(p);
+            let _ = ORIG_SETSOCKOPT.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_SETSOCKOPT,
+                p as *const c_void,
+                hooked_setsockopt as *const c_void,
+                "libshairplay!setsockopt",
+            ) {
+                applied += 1;
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"accept\0".as_ptr())) {
+            let f: FnAccept = std::mem::transmute(p);
+            let _ = ORIG_ACCEPT.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_ACCEPT,
+                p as *const c_void,
+                hooked_accept as *const c_void,
+                "libshairplay!accept",
+            ) {
+                applied += 1;
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"send\0".as_ptr())) {
+            let f: FnSend = std::mem::transmute(p);
+            let _ = ORIG_SEND.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_SEND,
+                p as *const c_void,
+                hooked_send as *const c_void,
+                "libshairplay!send",
+            ) {
+                applied += 1;
+            }
+        }
+    }
+    applied
+}
+
 pub unsafe fn install_network_hooks(
     h_airplay: HMODULE,
     h_shairplay: Option<HMODULE>,
@@ -307,7 +353,7 @@ unsafe extern "system" fn hooked_load_library_ex_w(
     res
 }
 
-fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
+pub(crate) fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
     let mut out = Vec::new();
     let mut buf_len = 16 * 1024u32;
     let mut buf = vec![0u8; buf_len as usize];
@@ -452,7 +498,7 @@ unsafe extern "system" fn hooked_send_arp(
     ret
 }
 
-unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
+pub(crate) unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
     let saved = WSAGetLastError();
     let rcv_buf = AIRPLAY_SO_RCVBUF_BYTES.to_ne_bytes();
     let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));

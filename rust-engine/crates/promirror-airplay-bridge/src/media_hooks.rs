@@ -46,6 +46,107 @@ pub fn set_audio_focus(id: u32) {
     ACTIVE_AUDIO_ID.store(id, Ordering::Relaxed);
 }
 
+pub(crate) fn alloc_stream_id() -> u32 {
+    NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn alloc_audio_id() -> u32 {
+    let id = NEXT_AUDIO_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_AUDIO_ID.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed);
+    id
+}
+
+pub(crate) fn release_audio_id(audio_id: u32) {
+    let _ = ACTIVE_AUDIO_ID.compare_exchange(audio_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
+pub(crate) fn audio_focus_allows(audio_id: u32) -> bool {
+    let active = ACTIVE_AUDIO_ID.load(Ordering::Relaxed);
+    active == 0 || active == audio_id
+}
+
+pub(crate) unsafe fn boost_media_thread_pub(high: bool) {
+    boost_media_thread(high);
+}
+
+pub(crate) fn push_video_reset(stream_id: u32) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_STREAM_RESET,
+            _reserved: stream_id,
+            capture_qpc: qpc_now(),
+            ..Default::default()
+        };
+        if let Ok(v) = ipc.video.lock() {
+            let _ = v.try_push(hdr, &[]);
+        }
+    }
+}
+
+pub(crate) fn push_video_extradata(stream_id: u32, w: u32, h: u32, pts_us: i64, annexb: &[u8]) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_H264_EXTRADATA,
+            flags: 0,
+            payload_len: annexb.len() as u32,
+            width_or_rate: w,
+            height_or_ch: h,
+            _reserved: stream_id,
+            pts_us,
+            capture_qpc: qpc_now(),
+        };
+        if let Ok(v) = ipc.video.lock() {
+            let _ = v.try_push(hdr, annexb);
+        }
+    }
+}
+
+pub(crate) fn push_video_au(
+    stream_id: u32,
+    w: u32,
+    h: u32,
+    flags: u32,
+    pts_us: i64,
+    capture_qpc: i64,
+    prefix: &[u8],
+    body: &[u8],
+) -> bool {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_H264_AU,
+            flags,
+            payload_len: 0,
+            width_or_rate: w,
+            height_or_ch: h,
+            _reserved: stream_id,
+            pts_us,
+            capture_qpc,
+        };
+        if let Ok(v) = ipc.video.lock() {
+            return matches!(v.try_push_prefixed(hdr, prefix, body), Ok(true));
+        }
+    }
+    false
+}
+
+pub(crate) fn push_audio_pcm(audio_id: u32, sample_rate: u32, channels: u32, pcm: &[u8]) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_PCM_AUDIO,
+            flags: 0,
+            payload_len: pcm.len() as u32,
+            width_or_rate: sample_rate,
+            height_or_ch: channels,
+            _reserved: audio_id,
+            pts_us: 0,
+            capture_qpc: qpc_now(),
+        };
+        if let Ok(a) = ipc.audio.lock() {
+            let _ = a.try_push(hdr, pcm);
+        }
+    }
+}
+
 struct ShimDecoder {
     stream_id: u32,
     via_usb: bool,

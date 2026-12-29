@@ -27,6 +27,14 @@ const MF_SA_D3D11_AWARE: GUID = GUID::from_u128(0x206B4FC8_FCF9_4C51_AFE3_976436
 // CODECAPI_AVLowLatencyMode = {9C27891A-ED7A-40E1-88E8-B22727A024EE}
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9C27891A_ED7A_40E1_88E8_B22727A024EE);
 
+// CODECAPI_AVDecVideoAcceleration_H264 = {F7DB8A2F-4F48-4EE8-AE31-8B6FBE558AE3}
+const CODECAPI_AV_DEC_VIDEO_ACCEL_H264: GUID =
+    GUID::from_u128(0xF7DB8A2F_4F48_4EE8_AE31_8B6FBE558AE3);
+
+// MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT = {851745D5-C3D6-476D-9527-498EF2D10D18}
+const MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT: GUID =
+    GUID::from_u128(0x851745D5_C3D6_476D_9527_498EF2D10D18);
+
 pub enum DecodedSurface {
     /// Zero-copy NV12 texture resident directly in GPU VRAM (Intel QuickSync / NVIDIA NVDEC / AMD VCN).
     D3d11 {
@@ -101,13 +109,29 @@ impl MfH264Decoder {
                 }
             }
 
-            // CRITICAL: CODECAPI_AVLowLatencyMode MUST be set via ICodecAPI (VARIANT_TRUE),
-            // NOT IMFAttributes::SetUINT32! Without this, CLSID_CMSH264DecoderMFT buffers
-            // 4..10 frames (67..167ms pure delay!) on iPhone High-Profile streams lacking VUI reorder=0.
+            // Enable hardware H.264 acceleration (NVDEC / VCN / QSV) & zero-reorder low-latency mode.
+            // Note: CLSID_CMSH264DecoderMFT expects VT_UI4 (`1u32`) for ICodecAPI properties
+            // (VT_BOOL returns E_INVALIDARG on Windows 11); try `1u32` first and fallback to `true`.
             if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
-                let v_true = VARIANT::from(true);
-                let res = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
-                tracing::info!(ok = res.is_ok(), "ICodecAPI::SetValue(CODECAPI_AVLowLatencyMode=true)");
+                let v_u32 = VARIANT::from(1u32);
+                let v_bool = VARIANT::from(true);
+                let accel_ok = codec_api
+                    .SetValue(&CODECAPI_AV_DEC_VIDEO_ACCEL_H264, &v_u32)
+                    .is_ok();
+                let low_lat_ok = codec_api
+                    .SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_u32)
+                    .or_else(|_| codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_bool))
+                    .is_ok();
+                tracing::info!(
+                    accel_ok,
+                    low_lat_ok,
+                    "ICodecAPI hardware H.264 + low-latency configured"
+                );
+            }
+
+            // Keep D3D11VA output surface pool tight (4 surfaces) for minimal VRAM & queue delay.
+            if let Ok(out_attrs) = transform.GetOutputStreamAttributes(0) {
+                let _ = out_attrs.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 4);
             }
 
             let w = init_width.max(64);

@@ -371,21 +371,24 @@ fn resolve_bridge_exe() -> Result<PathBuf, String> {
 }
 
 fn resolve_native_dir(bridge_exe: &Path) -> PathBuf {
+    let has_airplay_dll = |d: &Path| {
+        d.join("libshairplay-1.dll").is_file() || d.join("libairplay.dll").is_file()
+    };
     if let Some(dir) = bridge_exe.parent() {
-        if dir.join("libairplay.dll").is_file() {
+        if has_airplay_dll(dir) {
             return dir.to_path_buf();
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("libairplay.dll").is_file() {
+            if has_airplay_dll(dir) {
                 return dir.to_path_buf();
             }
             let mut cur = Some(dir.to_path_buf());
             for _ in 0..8 {
                 if let Some(d) = cur {
                     let cand = d.join("native-core");
-                    if cand.join("libairplay.dll").is_file() {
+                    if has_airplay_dll(&cand) {
                         return cand;
                     }
                     cur = d.parent().map(|p| p.to_path_buf());

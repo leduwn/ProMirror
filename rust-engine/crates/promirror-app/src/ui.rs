@@ -132,6 +132,7 @@ pub struct AppState {
     pub audio_devices: Vec<AudioDeviceInfo>,
 
     // Telemetry
+    #[allow(dead_code)]
     pub adapter_name: String,
     pub hw_decode: bool,
     pub vcam_active: bool,

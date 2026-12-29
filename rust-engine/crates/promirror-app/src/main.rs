@@ -50,9 +50,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -99,6 +101,7 @@ struct SwapChainWrap {
     sc: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
     dcomp: Option<DCompState>,
+    sc_flags: u32,
     w: u32,
     h: u32,
 }
@@ -125,7 +128,9 @@ impl SwapChainWrap {
             let target: IDCompositionTarget = dcomp_dev.CreateTargetForHwnd(hwnd, true)?;
             let visual: IDCompositionVisual = dcomp_dev.CreateVisual()?;
 
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+            let mut sc_flags = waitable_flag;
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
                 Height: h,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -136,11 +141,25 @@ impl SwapChainWrap {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
+                Flags: sc_flags,
             };
-            let sc = ctx
+            let sc = match ctx
                 .factory
-                .CreateSwapChainForComposition(&ctx.device, &desc, None)?;
+                .CreateSwapChainForComposition(&ctx.device, &desc, None)
+            {
+                Ok(sc) => {
+                    if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
+                        let _ = sc2.SetMaximumFrameLatency(1);
+                    }
+                    sc
+                }
+                Err(_) => {
+                    sc_flags = 0;
+                    desc.Flags = 0;
+                    ctx.factory
+                        .CreateSwapChainForComposition(&ctx.device, &desc, None)?
+                }
+            };
             let back: ID3D11Texture2D = sc.GetBuffer(0)?;
             let mut rtv = None;
             ctx.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
@@ -157,6 +176,7 @@ impl SwapChainWrap {
                     _target: target,
                     _visual: visual,
                 }),
+                sc_flags,
                 w,
                 h,
             })
@@ -201,6 +221,7 @@ impl SwapChainWrap {
                             sc,
                             rtv,
                             dcomp: None,
+                            sc_flags: 0,
                             w,
                             h,
                         });
@@ -227,7 +248,7 @@ impl SwapChainWrap {
             if size_changed {
                 self.rtv = None;
                 ctx.context.OMSetRenderTargets(None, None);
-                match self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) {
+                match self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(self.sc_flags as i32)) {
                     Ok(()) => {
                         self.w = w;
                         self.h = h;
@@ -586,7 +607,13 @@ impl MirrorWindowSlot {
             ).is_err() {
                 return false;
             }
-            let result = unsafe { out.swapchain.sc.Present(0, DXGI_PRESENT(0)) };
+            let result = unsafe {
+                let hr = out.swapchain.sc.Present(0, DXGI_PRESENT(0));
+                if d3d.is_discrete {
+                    d3d.context.Flush();
+                }
+                hr
+            };
             if result == windows::Win32::Foundation::S_OK {
                 self.record_video_present();
                 return true;
@@ -1932,7 +1959,11 @@ impl ProMirrorApp {
                                 slot.state.video_w,
                                 slot.state.video_h,
                                 slot.state.total_rotation(),
-                                if slot.state.hw_decode { "D3D11VA" } else { "SW" },
+                                if slot.state.hw_decode {
+                                    self.d3d.as_ref().map(|d| d.hw_engine_name()).unwrap_or("D3D11VA")
+                                } else {
+                                    "SW"
+                                },
                                 slot.state.fps_rx,
                                 slot.state.fps_out,
                                 fps_1p_low,
@@ -2153,7 +2184,13 @@ impl ProMirrorApp {
                     &primitives,
                     clear,
                 );
-                let result = unsafe { slot.swapchain.sc.Present(0, DXGI_PRESENT(0)) };
+                let result = unsafe {
+                    let hr = slot.swapchain.sc.Present(0, DXGI_PRESENT(0));
+                    if d3d.is_discrete {
+                        d3d.context.Flush();
+                    }
+                    hr
+                };
                 if !slot.state.using_output_window && result == windows::Win32::Foundation::S_OK {
                     slot.record_video_present();
                 }

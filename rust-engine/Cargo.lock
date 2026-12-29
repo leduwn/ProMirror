@@ -1359,7 +1359,10 @@ dependencies = [
 name = "promirror-airplay-bridge"
 version = "2.4.2"
 dependencies = [
+ "aes",
+ "ctr",
  "promirror-ipc",
+ "rand_core",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -1371,6 +1374,7 @@ version = "2.4.2"
 dependencies = [
  "egui",
  "image",
+ "promirror-airplay",
  "promirror-audio",
  "promirror-ipc",
  "promirror-media",

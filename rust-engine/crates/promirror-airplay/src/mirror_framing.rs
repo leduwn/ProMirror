@@ -15,7 +15,7 @@ pub enum MirrorPayloadType {
 impl From<u16> for MirrorPayloadType {
     fn from(v: u16) -> Self {
         match v {
-            0 => Self::VideoAvcc,
+            0 | 0x1000 => Self::VideoAvcc,
             1 => Self::CodecConfigAvcc,
             2 => Self::Heartbeat,
             5 => Self::StreamingReport,
