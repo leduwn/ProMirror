@@ -49,6 +49,7 @@ fn display_profile_for_quality(quality: i32) -> DisplayProfile {
     match quality {
         0 => DisplayProfile::hd_720p_60(),
         1 => DisplayProfile::hd_1080p_60(),
+        5 => DisplayProfile::uhd_4k_60(),
         _ => DisplayProfile::qhd_2k_60(),
     }
 }

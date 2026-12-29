@@ -121,13 +121,14 @@ pub const SUPPORTED_MODES: &[VideoModeSpec] = &[
     VideoModeSpec { width: 1280, height: 720, fps_num: 120, fps_den: 1, format: VCAM_FMT_NV12 },
 ];
 
-/// Normalizes a device resolution to even dimensions fitting inside `VCAM_MAX_SLOT_BYTES` (8 MiB YUY2)
-/// while preserving its EXACT aspect ratio (zero black bars!).
+/// Normalizes any iPhone or iPad resolution to 4px-aligned width / 2px-aligned height
+/// fitting inside `VCAM_MAX_SLOT_BYTES` (8 MiB YUY2) while preserving its EXACT aspect ratio
+/// (zero black bars, clean NV12/YUY2 stride on OBS & TikTok LIVE Studio!).
 pub fn fit_native_size_for_vcam(w: u32, h: u32) -> Option<(u32, u32)> {
     if w < 64 || h < 64 {
         return None;
     }
-    let mut fw = (w & !1).max(64);
+    let mut fw = (w & !3).max(64);
     let mut fh = (h & !1).max(64);
     // Ensure both YUY2 (w*h*2) and NV12 fit comfortably inside VCAM_MAX_SLOT_BYTES (8 MiB).
     let max_pixels = (VCAM_MAX_SLOT_BYTES / 2) as f64;
@@ -136,21 +137,21 @@ pub fn fit_native_size_for_vcam(w: u32, h: u32) -> Option<(u32, u32)> {
         let scale_pix = (max_pixels / pixels).sqrt();
         let scale_dim = 2560.0 / (fw.max(fh) as f64);
         let scale = scale_pix.min(scale_dim);
-        fw = (((fw as f64) * scale) as u32 & !1).max(64);
+        fw = (((fw as f64) * scale) as u32 & !3).max(64);
         fh = (((fh as f64) * scale) as u32 & !1).max(64);
     }
     Some((fw, fh))
 }
 
 /// Builds a scaled native-aspect resolution whose longer edge equals `target_long_edge`
-/// (even-aligned for NV12/YUY2 4:2:0/4:2:2), preserving the EXACT device aspect ratio!
+/// (4px-aligned width / 2px-aligned height for NV12/YUY2), preserving the EXACT device aspect ratio!
 fn scaled_native_aspect(w: u32, h: u32, target_long_edge: u32) -> Option<(u32, u32)> {
     let long = w.max(h);
     if long <= target_long_edge + 32 {
         return None;
     }
     let scale = (target_long_edge as f64) / (long as f64);
-    let sw = (((w as f64) * scale).round() as u32 & !1).max(64);
+    let sw = (((w as f64) * scale).round() as u32 & !3).max(64);
     let sh = (((h as f64) * scale).round() as u32 & !1).max(64);
     if sw >= 64 && sh >= 64 {
         Some((sw, sh))

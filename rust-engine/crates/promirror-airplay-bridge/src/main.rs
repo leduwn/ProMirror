@@ -395,13 +395,14 @@ fn main() {
             }
             "--quality" => {
                 if let Some(v) = args.next() {
-                    let px = match v.to_ascii_lowercase().as_str() {
-                        "720p" | "0" => WindowPixel::Type720p,
-                        "1080p" | "1" => WindowPixel::Type1080p,
-                        _ => WindowPixel::Type2k,
+                    let q = match v.to_ascii_lowercase().as_str() {
+                        "720p" | "0" => 0,
+                        "1080p" | "1" => 1,
+                        "4k" | "5" => 5,
+                        _ => 4,
                     };
-                    TARGET_PIXEL.store(px as i32, Ordering::Relaxed);
-                    net_hooks::set_target_quality(px as i32);
+                    TARGET_PIXEL.store(q, Ordering::Relaxed);
+                    net_hooks::set_target_quality(q);
                 }
             }
             "--no-airplay" => enable_airplay = false,

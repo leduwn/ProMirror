@@ -744,7 +744,15 @@ impl MirrorWindowSlot {
         let avail_phone_w = (max_w_budget - tb_extra_w).max(220.0);
         let avail_phone_h = (max_h_budget - tb_extra_h).max(220.0);
 
-        let mut ph = avail_phone_h.min(if landscape { 720.0 } else { 860.0 });
+        let mut ph = avail_phone_h.min(if landscape {
+            if self.state.bezel == DeviceBezel::IPad {
+                (avail_phone_h * 0.86).clamp(560.0, 840.0)
+            } else {
+                (avail_phone_h * 0.80).clamp(520.0, 760.0)
+            }
+        } else {
+            (avail_phone_h * 0.90).clamp(620.0, 900.0)
+        });
         let mut pw = (ph * inner_ry * ar) / inner_rx;
 
         if pw > avail_phone_w {
@@ -2245,6 +2253,7 @@ impl ProMirrorApp {
             let label = match q {
                 0 => "720P (60 FPS)",
                 1 => "1080P (60 FPS)",
+                5 => "4K / Gốc (60 FPS)",
                 _ => "2K (60 FPS)",
             };
             if let Some(b) = self.bridge.as_ref() {
@@ -2801,10 +2810,13 @@ fn classify_bezel(ipad_flag: i32, w: u32, h: u32) -> DeviceBezel {
     }
     if w > 0 && h > 0 {
         let aspect = (w.max(h) as f32) / (w.min(h) as f32);
+        // Modern Face ID iPhones (19.5:9 / 20:9, e.g. iPhone X..17 Pro Max): ~2.16
         if aspect >= 1.95 {
             return DeviceBezel::IPhoneX;
         }
-        if aspect < 1.55 {
+        // All iPads: 4:3 (1.333), iPad Pro 11"/Air (1.432), iPad Mini 6/7 (1.523), Stage Manager (~1.56)
+        // Classic 16:9 iPhones (SE / 8 / 8 Plus) sit at 1.778.
+        if aspect < 1.62 {
             return DeviceBezel::IPad;
         }
     }
@@ -2994,5 +3006,22 @@ mod tests {
         swapchain.resize(&ctx, 640, 360);
         assert_eq!((swapchain.w, swapchain.h), (640, 360));
         assert!(swapchain.rtv.is_some());
+    }
+
+    #[test]
+    fn classifies_all_iphone_and_ipad_screen_ratios_accurately() {
+        // Modern Face ID iPhones (portrait & landscape, 2K & 1080p)
+        assert_eq!(classify_bezel(0, 1184, 2560), DeviceBezel::IPhoneX);
+        assert_eq!(classify_bezel(0, 2560, 1184), DeviceBezel::IPhoneX);
+        assert_eq!(classify_bezel(0, 888, 1920), DeviceBezel::IPhoneX);
+        // Classic 16:9 iPhone SE / 8 / 8 Plus
+        assert_eq!(classify_bezel(0, 1080, 1920), DeviceBezel::Classic);
+        assert_eq!(classify_bezel(0, 1920, 1080), DeviceBezel::Classic);
+        // iPad Pro 12.9"/13" (4:3), iPad Pro 11"/Air (1.43:1), iPad Mini 6/7 (1.52:1)
+        assert_eq!(classify_bezel(0, 1920, 2560), DeviceBezel::IPad);
+        assert_eq!(classify_bezel(0, 2560, 1920), DeviceBezel::IPad);
+        assert_eq!(classify_bezel(0, 1788, 2560), DeviceBezel::IPad);
+        assert_eq!(classify_bezel(0, 1680, 2560), DeviceBezel::IPad);
+        assert_eq!(classify_bezel(0, 2266, 1488), DeviceBezel::IPad);
     }
 }

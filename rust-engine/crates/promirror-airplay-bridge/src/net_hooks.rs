@@ -90,9 +90,10 @@ static TARGET_DISPLAY_H: AtomicU16 = AtomicU16::new(2560);
 
 pub fn set_target_quality(quality: i32) {
     let (w, h) = match quality {
-        0 => (1280u16, 1280u16), // 720P @ 60 FPS (landscape 1280x592, portrait 592x1280)
-        1 => (1920u16, 1920u16), // 1080P @ 60 FPS (landscape 1920x888, portrait 888x1920)
-        _ => (2560u16, 2560u16), // 2K @ 60 FPS (landscape 2560x1184, portrait 1184x2560)
+        0 => (1280u16, 1280u16), // 720P @ 60 FPS (iPhone & iPad portrait/landscape)
+        1 => (1920u16, 1920u16), // 1080P @ 60 FPS (iPhone 1920x888 / 888x1920, iPad 1920x1440 / 1440x1920)
+        5 => (3840u16, 3840u16), // 4K / Native Retina @ 60 FPS (iPad Pro 13" 2752x2064, iPhone 16/17 PM 1320x2868)
+        _ => (2560u16, 2560u16), // 2K @ 60 FPS (iPhone 2560x1184 / 1184x2560, iPad 2560x1920 / 1920x2560)
     };
     TARGET_DISPLAY_W.store(w, Ordering::Relaxed);
     TARGET_DISPLAY_H.store(h, Ordering::Relaxed);
