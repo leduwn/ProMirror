@@ -1083,6 +1083,82 @@ impl ProMirrorApp {
     ) -> Option<(usize, bool)> {
         let info = self.streams.get(&stream_id)?;
         let (origin, rotation) = (info.origin.clone(), info.rotation);
+
+        // Seamless AirPlay -> USB handover: when the user plugs in the SAME iPhone via cable
+        // while it is mirroring (or waiting) over AirPlay, immediately close the AirPlay session
+        // and switch that exact window + Virtual Camera slot over to USB with zero wait.
+        if origin.usb {
+            if let Some(usb_name) = self.pending_usb.as_ref().map(|u| u.name.as_str()) {
+                if let Some(air_idx) = self.slots.iter().position(|s| {
+                    s.state.mirroring
+                        && !s.state.via_usb
+                        && same_device_name(&s.state.device_name, usb_name)
+                }) {
+                    let old_stream = self.slots[air_idx].stream_id.take();
+                    let old_aid = self.slots[air_idx].airplay_id.take();
+                    if let Some(old) = old_stream {
+                        self.close_stream(old);
+                    }
+                    if let Some(aid) = old_aid {
+                        self.phones.remove(&aid);
+                        if let Some(av) = self.airplay_video.as_ref() {
+                            av.disconnect(Some(aid));
+                        }
+                        if let Some(native) = self.native_airplay.as_ref() {
+                            native.disconnect(aid);
+                        }
+                        if let Some(bridge) = self.bridge.as_ref() {
+                            bridge.disconnect_id(aid);
+                        }
+                    }
+                    let (name, model, ipad) = self
+                        .pending_usb
+                        .take()
+                        .map(|usb| (usb.name, usb.model, usb.ipad))
+                        .unwrap_or_default();
+                    let slot = &mut self.slots[air_idx];
+                    slot.stream_id = Some(stream_id);
+                    slot.phone_addr = None;
+                    let waited_until = slot.gone_deadline.take();
+                    slot.state
+                        .toast_text
+                        .take_if(|(_, until)| Some(*until) == waited_until);
+                    slot.recovering = false;
+                    slot.state.via_usb = true;
+                    slot.state.mirroring = true;
+                    slot.state.page = ScreenPage::Mirroring;
+                    slot.state.mirror_settings_sub = None;
+                    slot.state.paused = false;
+                    slot.state.stream_rotation = rotation;
+                    slot.state.video_w = format.width;
+                    slot.state.video_h = format.height;
+                    slot.state.bezel = classify_bezel(ipad, format.width, format.height);
+                    if !name.is_empty() {
+                        slot.state.device_name = name.clone();
+                        slot.window.set_title(&format!("ProMirror - {name} (USB)"));
+                        if let Some(out) = slot.output.as_ref() {
+                            out.window.set_title(&slot.output_title());
+                        }
+                    }
+                    if !model.is_empty() {
+                        slot.state.device_model = model;
+                    }
+                    slot.state.set_toast("Đã chuyển sang kết nối USB");
+                    slot.sync_view();
+                    slot.redraw();
+                    tracing::info!(
+                        stream_id,
+                        rotation,
+                        window = air_idx,
+                        ?format,
+                        "handed over same iPhone seamlessly from AirPlay to USB"
+                    );
+                    self.refocus_audio(air_idx);
+                    return Some((air_idx, true));
+                }
+            }
+        }
+
         let windows: Vec<WindowUse> = self.slots.iter().map(MirrorWindowSlot::window_use).collect();
         let placement = place_stream(&windows, stream_id, &origin);
         let idx = match placement {
@@ -1665,6 +1741,26 @@ impl ProMirrorApp {
                     model,
                     name,
                 } => {
+                    // Proactively close any AirPlay session belonging to this exact same iPhone
+                    // as soon as USB Lockdown identifies it, so iOS switches cleanly to cable.
+                    if let Some(air_idx) = self.slots.iter().position(|s| {
+                        s.state.mirroring
+                            && !s.state.via_usb
+                            && same_device_name(&s.state.device_name, &name)
+                    }) {
+                        if let Some(aid) = self.slots[air_idx].airplay_id {
+                            if let Some(av) = self.airplay_video.as_ref() {
+                                av.disconnect(Some(aid));
+                            }
+                            if let Some(native) = self.native_airplay.as_ref() {
+                                native.disconnect(aid);
+                            }
+                            if let Some(bridge) = self.bridge.as_ref() {
+                                bridge.disconnect_id(aid);
+                            }
+                        }
+                    }
+
                     if let Some(slot) = self
                         .slots
                         .iter_mut()
@@ -1685,6 +1781,14 @@ impl ProMirrorApp {
                         slot.state.bezel = classify_bezel(ipad, w, h);
                         slot.needs_redraw = true;
                         need_layout = true;
+                        // If a duplicate AirPlay slot for the same phone is still open, close it.
+                        if let Some(dup_idx) = self.slots.iter().position(|s| {
+                            s.state.mirroring
+                                && !s.state.via_usb
+                                && same_device_name(&s.state.device_name, &name)
+                        }) {
+                            self.disconnect_slot_index(dup_idx, false);
+                        }
                     } else {
                         self.pending_usb = Some(PendingUsbMeta { name, model, ipad });
                     }
@@ -1707,11 +1811,28 @@ impl ProMirrorApp {
                     }
                 }
                 BridgeEvent::MirrorStop { ip } => {
+                    let mut closed_active = false;
                     if let (Some(av), Ok(ip_v4)) = (
                         self.airplay_video.as_ref(),
                         ip.parse::<std::net::Ipv4Addr>(),
                     ) {
-                        av.on_mirror_stop(ip_v4);
+                        closed_active = av.on_mirror_stop(ip_v4);
+                    }
+                    // If the TCP socket already closed with an error milliseconds before RTSP
+                    // /stop2 arrived, cancel any waiting reconnect slot for this iPhone immediately.
+                    if !closed_active && !ip.is_empty() {
+                        if let Some(idx) = self.slots.iter().position(|s| {
+                            s.state.mirroring
+                                && !s.state.via_usb
+                                && s.stream_id.is_none()
+                                && s.gone_deadline.is_some()
+                                && !s.recovering
+                                && s.phone_addr.as_deref() == Some(ip.as_str())
+                        }) {
+                            tracing::info!(%ip, idx, "cancelling waiting AirPlay slot on /stop2");
+                            self.disconnect_slot_index(idx, false);
+                            need_layout = true;
+                        }
                     }
                 }
                 BridgeEvent::ExtSessionBind { id, ip } => {
@@ -2895,6 +3016,12 @@ fn map_winit_key(pk: PhysicalKey) -> Option<Key> {
     }
 }
 
+fn same_device_name(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && !b.is_empty() && a.to_lowercase() == b.to_lowercase()
+}
+
 fn main() {
     preserve_timer_and_boost_process();
     diagnostics::init_logging();
@@ -2910,6 +3037,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_same_device_name_unicode_and_rejects_empty() {
+        assert!(same_device_name("Nhân Viên Z13", "Nhân Viên Z13"));
+        assert!(same_device_name(" Nhân Viên Z13 ", "nhân viên z13"));
+        assert!(!same_device_name("Nhân Viên Z13", "iPhone 15 Pro"));
+        assert!(!same_device_name("", ""));
+        assert!(!same_device_name("   ", "Nhân Viên Z13"));
+    }
 
     #[test]
     fn classifies_all_iphone_and_ipad_screen_ratios_accurately() {

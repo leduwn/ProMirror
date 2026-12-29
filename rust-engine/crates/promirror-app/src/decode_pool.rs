@@ -209,9 +209,13 @@ pub struct DirectVideoStream {
 }
 
 impl DirectVideoStream {
-    /// Queues an Annex-B access unit or the parameter sets.
+    /// Queues an Annex-B access unit, parameter sets, or stream reset.
     pub fn push_packet(&mut self, kind: u32, flags: u32, capture_qpc: i64, data: Vec<u8>) {
         if let Some(worker) = self.worker.as_mut() {
+            if kind == KIND_STREAM_RESET {
+                worker.needs_idr = true;
+                return;
+            }
             worker.push(kind, flags, capture_qpc, data);
         }
     }
@@ -449,6 +453,10 @@ impl StreamDecoder {
         while let Ok(pkt) = rx.recv() {
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if pkt.kind == KIND_STREAM_RESET {
+                self.reset();
+                continue;
             }
             if pkt.kind == KIND_H264_EXTRADATA {
                 if is_annexb(&pkt.data) {

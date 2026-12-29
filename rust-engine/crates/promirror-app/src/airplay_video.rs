@@ -299,14 +299,16 @@ impl AirPlayMirrorHost {
         self.state.key_cv.notify_all();
     }
 
-    pub fn on_mirror_stop(&self, ip: Ipv4Addr) {
+    pub fn on_mirror_stop(&self, ip: Ipv4Addr) -> bool {
         if ip.is_unspecified() {
-            return;
+            return false;
         }
         let Ok(map) = self.state.active_sessions.lock() else {
-            return;
+            return false;
         };
+        let mut matched = false;
         for (session_id, sess) in map.iter().filter(|(_, s)| s.ip == ip) {
+            matched = true;
             let age_ms = sess.started.elapsed().as_millis() as u64;
             let silent = qpc_now() - sess.last_packet.load(Ordering::Relaxed);
             let silent_ms = (silent.max(0) as i128 * 1000 / qpc_freq() as i128) as u64;
@@ -318,6 +320,7 @@ impl AirPlayMirrorHost {
                 None => {}
             }
         }
+        matched
     }
 
     pub fn disconnect(&self, target_id: Option<u64>) {
@@ -368,6 +371,46 @@ fn wait_for_key(
         }
         let (g, _) = st.key_cv.wait_timeout(guard, deadline - now).ok()?;
         guard = g;
+    }
+}
+
+enum HeaderRead {
+    Ok,
+    /// Peer closed the TCP stream cleanly (FIN) on a packet boundary — iPhone stopped mirroring.
+    CleanEof,
+    /// Socket error or mid-header truncation — network drop or broken peer.
+    Lost(std::io::Error),
+}
+
+fn read_mirror_header(reader: &mut impl Read, buf: &mut [u8; MIRROR_HEADER_SIZE]) -> HeaderRead {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return HeaderRead::CleanEof;
+                }
+                return HeaderRead::Lost(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("truncated mirror header ({filled}/{} bytes)", buf.len()),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return HeaderRead::Lost(e),
+        }
+    }
+    HeaderRead::Ok
+}
+
+fn classify_session_end(code: u8, lost: bool) -> EndReason {
+    match code {
+        stop_code::CLOSED => EndReason::Closed,
+        stop_code::REPLACED => EndReason::Replaced,
+        stop_code::ENDED => EndReason::Ended,
+        stop_code::LOST => EndReason::Lost,
+        _ if lost => EndReason::Lost,
+        _ => EndReason::Ended,
     }
 }
 
@@ -501,11 +544,21 @@ fn run_client_session(
     let mut width: u32 = 0;
     let mut height: u32 = 0;
     let mut logged_first = false;
+    // A connection that breaks is worth waiting for; a clean TCP FIN from the phone is not.
+    let mut lost = false;
 
     while !global_stop.load(Ordering::Relaxed) && session_stop.load(Ordering::Relaxed) == 0 {
-        if let Err(e) = stream.read_exact(&mut hdr_buf) {
-            tracing::info!(session_id, %e, "64-bit AirPlay mirror TCP header EOF/closed");
-            break;
+        match read_mirror_header(&mut stream, &mut hdr_buf) {
+            HeaderRead::Ok => {}
+            HeaderRead::CleanEof => {
+                tracing::info!(session_id, "64-bit AirPlay mirror TCP closed cleanly by peer (FIN)");
+                break;
+            }
+            HeaderRead::Lost(e) => {
+                tracing::info!(session_id, %e, "64-bit AirPlay mirror TCP header error/lost");
+                lost = true;
+                break;
+            }
         }
         let capture_qpc = qpc_now();
         last_packet.store(capture_qpc, Ordering::Relaxed);
@@ -516,12 +569,14 @@ fn run_client_session(
 
         if payload_size > MAX_MIRROR_PAYLOAD {
             tracing::warn!(session_id, payload_size, payload_type, "invalid mirror payload size");
+            lost = true;
             break;
         }
         payload_buf.resize(payload_size, 0);
         if payload_size > 0 {
             if let Err(e) = stream.read_exact(&mut payload_buf) {
                 tracing::info!(session_id, %e, "64-bit AirPlay mirror TCP payload EOF/closed");
+                lost = true;
                 break;
             }
         }
@@ -629,13 +684,7 @@ fn run_client_session(
     }
 
     let code = session_stop.load(Ordering::Acquire);
-    let reason = match code {
-        stop_code::CLOSED => EndReason::Closed,
-        stop_code::REPLACED => EndReason::Replaced,
-        stop_code::ENDED => EndReason::Ended,
-        stop_code::LOST | 0 => EndReason::Lost,
-        _ => EndReason::Lost,
-    };
+    let reason = classify_session_end(code, lost);
     if reason == EndReason::Lost && !peer_ip.is_unspecified() {
         if let Ok(mut b) = st.broken.lock() {
             b.insert(peer_ip, Instant::now());
@@ -676,5 +725,42 @@ mod tests {
         );
         assert!(decode_hex_16("1234").is_none());
         assert!(decode_hex_16("zz112233445566778899aabbccddeeff").is_none());
+    }
+
+    #[test]
+    fn clean_tcp_fin_at_header_boundary_ends_without_waiting() {
+        let mut hdr = [0u8; MIRROR_HEADER_SIZE];
+        let mut empty: &[u8] = &[];
+        assert!(matches!(read_mirror_header(&mut empty, &mut hdr), HeaderRead::CleanEof));
+        let reason = classify_session_end(0, false);
+        assert_eq!(reason, EndReason::Ended);
+        assert_eq!(promirror_core::placement::wait_for_return_ms(reason, false), 0);
+    }
+
+    #[test]
+    fn truncated_header_or_socket_error_marks_session_lost() {
+        let mut hdr = [0u8; MIRROR_HEADER_SIZE];
+        let mut partial: &[u8] = &[1u8; 24];
+        assert!(matches!(read_mirror_header(&mut partial, &mut hdr), HeaderRead::Lost(_)));
+        let reason = classify_session_end(0, true);
+        assert_eq!(reason, EndReason::Lost);
+        assert!(promirror_core::placement::wait_for_return_ms(reason, false) > 0);
+    }
+
+    #[test]
+    fn explicit_stop_codes_override_socket_state() {
+        assert_eq!(classify_session_end(stop_code::ENDED, true), EndReason::Ended);
+        assert_eq!(classify_session_end(stop_code::CLOSED, true), EndReason::Closed);
+        assert_eq!(classify_session_end(stop_code::REPLACED, true), EndReason::Replaced);
+        assert_eq!(classify_session_end(stop_code::LOST, false), EndReason::Lost);
+    }
+
+    #[test]
+    fn valid_header_reads_completely() {
+        let expected = [0x5Au8; MIRROR_HEADER_SIZE];
+        let mut slice = expected.as_slice();
+        let mut hdr = [0u8; MIRROR_HEADER_SIZE];
+        assert!(matches!(read_mirror_header(&mut slice, &mut hdr), HeaderRead::Ok));
+        assert_eq!(hdr, expected);
     }
 }
