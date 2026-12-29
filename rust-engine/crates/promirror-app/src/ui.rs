@@ -1696,7 +1696,7 @@ fn render_floating_toolbar(
             draw_chevron(
                 ui.painter(),
                 tab_r.center(),
-                ChevronDir::Down,
+                ChevronDir::Up,
                 4.5,
                 if resp.hovered() { BLUE_ACCENT } else { TEXT_SECONDARY },
             );
@@ -1751,7 +1751,7 @@ fn render_floating_toolbar(
         draw_chevron(
             ui.painter(),
             close_r.center(),
-            ChevronDir::Up,
+            ChevronDir::Down,
             4.5,
             if resp.hovered() { BLUE_ACCENT } else { TEXT_SECONDARY },
         );
