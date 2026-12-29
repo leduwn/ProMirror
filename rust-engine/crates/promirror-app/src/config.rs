@@ -59,6 +59,10 @@ pub struct AppConfig {
     pub fullscreen_stretch: bool,
     /// Show video without the extra copy that window capture in OBS and TikTok relies on.
     pub low_latency_display: bool,
+    /// Automatically check GitHub Releases for newer versions on startup (default true).
+    pub auto_check_update: bool,
+    /// Version explicitly skipped by user ("Bỏ qua bản này"); ignored on manual checks.
+    pub skipped_update_version: String,
     pub output_dir: PathBuf,
     pub screenshot_png: bool,
 }
@@ -91,6 +95,8 @@ impl Default for AppConfig {
             auto_fullscreen: false,
             fullscreen_stretch: false,
             low_latency_display: false,
+            auto_check_update: true,
+            skipped_update_version: String::new(),
             output_dir: docs,
             screenshot_png: true,
         }
@@ -176,6 +182,8 @@ impl AppConfig {
                 "AutoFullscreen" => cfg.auto_fullscreen = parse_bool(val, false),
                 "FullscreenForceShow" => cfg.fullscreen_stretch = parse_bool(val, false),
                 "LowLatencyDisplay" => cfg.low_latency_display = parse_bool(val, false),
+                "AutoCheckUpdate" => cfg.auto_check_update = parse_bool(val, true),
+                "SkippedUpdateVersion" => cfg.skipped_update_version = val.to_string(),
                 "OutputDir" if !val.is_empty() => cfg.output_dir = PathBuf::from(val),
                 "OutputImageFileFormat" => cfg.screenshot_png = !val.eq_ignore_ascii_case("JPG"),
                 "AudioMuted" => cfg.audio_muted = parse_bool(val, false),
@@ -236,6 +244,8 @@ impl AppConfig {
             ("AutoFullscreen", bool_str(self.auto_fullscreen)),
             ("FullscreenForceShow", bool_str(self.fullscreen_stretch)),
             ("LowLatencyDisplay", bool_str(self.low_latency_display)),
+            ("AutoCheckUpdate", bool_str(self.auto_check_update)),
+            ("SkippedUpdateVersion", self.skipped_update_version.clone()),
             ("OutputDir", self.output_dir.to_string_lossy().to_string()),
             (
                 "OutputImageFileFormat",

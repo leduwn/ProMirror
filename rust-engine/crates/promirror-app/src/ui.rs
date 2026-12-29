@@ -9,6 +9,7 @@ use promirror_audio::wasapi::AudioDeviceInfo;
 use crate::assets::{IconPair, UiAssets};
 use crate::config::{AppConfig, ColorPreset};
 use crate::egui_d3d11::VIDEO_TEXTURE_ID;
+use crate::updater::ReleaseInfo;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -79,6 +80,10 @@ pub struct UiActions {
     pub audio_device_changed: Option<String>,
     pub topmost_changed: Option<bool>,
     pub resize_for_mirror: bool,
+    pub check_update_manual: bool,
+    pub start_update_download: Option<ReleaseInfo>,
+    pub skip_update_version: Option<String>,
+    pub open_update_url: Option<String>,
 }
 
 pub struct AppState {
@@ -141,6 +146,13 @@ pub struct AppState {
     // Toast notification
     pub toast_text: Option<(String, Instant)>,
 
+    // GitHub Releases Auto-Update UI state
+    pub update_checking: bool,
+    pub update_status_text: Option<String>,
+    pub update_prompt: Option<ReleaseInfo>,
+    pub update_downloading: Option<(u64, u64)>,
+    pub update_error: Option<String>,
+
     // Transparent DirectComposition mode active
     pub transparent_window: bool,
     // Dedicated borderless opaque Output window active underneath Preview (exact original ProMirror!)
@@ -197,6 +209,11 @@ impl AppState {
             hw_decode,
             vcam_active: false,
             toast_text: None,
+            update_checking: false,
+            update_status_text: None,
+            update_prompt: None,
+            update_downloading: None,
+            update_error: None,
             transparent_window,
             using_output_window: false,
         }
@@ -322,6 +339,11 @@ pub fn render_ui(ctx: &Context, state: &mut AppState, assets: &mut UiAssets) -> 
         _ => {
             render_disconnected_window(ctx, state, assets, &mut actions);
         }
+    }
+
+    // Interactive Update Confirmation Dialog (asks user BEFORE downloading/installing!)
+    if !state.fullscreen && state.update_prompt.is_some() {
+        render_update_prompt_modal(ctx, state, &mut actions);
     }
 
     // Floating Toast (e.g. "Đã lưu ảnh chụp màn hình")
@@ -2557,6 +2579,54 @@ fn render_settings_body(
                                         }
                                     }
                                 });
+
+                                section_divider(ui);
+                                section_heading(ui, "Cập nhật phần mềm (GitHub Releases)");
+                                if pro_checkbox(
+                                    ui,
+                                    &mut state.config.auto_check_update,
+                                    "Tự động kiểm tra bản cập nhật mới khi mở ứng dụng",
+                                ) {
+                                    actions.config_changed = true;
+                                }
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let btn_lbl = if state.update_checking {
+                                        "Đang kiểm tra..."
+                                    } else {
+                                        "Kiểm tra cập nhật ngay"
+                                    };
+                                    let btn = ui.add_enabled(
+                                        !state.update_checking && state.update_downloading.is_none(),
+                                        egui::Button::new(
+                                            RichText::new(btn_lbl).size(12.0).color(BLUE_ACCENT),
+                                        )
+                                        .fill(Color32::from_rgb(239, 246, 255))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgb(191, 219, 254),
+                                        ))
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(155.0, 28.0)),
+                                    );
+                                    if btn.clicked() {
+                                        actions.check_update_manual = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!("Hiện tại: v{APP_VERSION}"))
+                                            .size(11.5)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                                if let Some(ref st_msg) = state.update_status_text {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(st_msg).size(11.5).color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             });
                         });
                 }
@@ -2710,10 +2780,296 @@ fn render_settings_body(
                                         .size(12.0)
                                         .color(TEXT_SECTION),
                                 );
+
+                                ui.add_space(14.0);
+                                let check_lbl = if state.update_checking {
+                                    "Đang kiểm tra bản cập nhật..."
+                                } else {
+                                    "Kiểm tra cập nhật (GitHub)"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !state.update_checking && state.update_downloading.is_none(),
+                                        egui::Button::new(
+                                            RichText::new(check_lbl).size(12.0).color(BLUE_ACCENT),
+                                        )
+                                        .fill(Color32::from_rgb(239, 246, 255))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgb(191, 219, 254),
+                                        ))
+                                        .rounding(Rounding::same(16.0))
+                                        .min_size(Vec2::new(186.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.check_update_manual = true;
+                                }
+                                if let Some(ref st_msg) = state.update_status_text {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(st_msg).size(11.5).color(TEXT_SECONDARY),
+                                    );
+                                }
                             });
                         });
                 }
             }
+        });
+}
+
+fn render_update_prompt_modal(ctx: &Context, state: &mut AppState, actions: &mut UiActions) {
+    let Some(info) = state.update_prompt.clone() else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    let pad = if state.transparent_window && !state.mirroring {
+        CARD_SHADOW_PAD
+    } else {
+        0.0
+    };
+    let backdrop = screen.shrink(pad);
+
+    // Dimmed overlay inside the card bounds so the user clearly sees the update prompt
+    egui::Area::new(egui::Id::new("pm_update_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(backdrop.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(backdrop.size(), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                Rounding::same(if state.transparent_window && !state.mirroring {
+                    12.0
+                } else {
+                    0.0
+                }),
+                Color32::from_rgba_unmultiplied(15, 23, 42, 128),
+            );
+        });
+
+    let modal_w = (backdrop.width() - 36.0).clamp(260.0, 368.0);
+    egui::Area::new(egui::Id::new("pm_update_modal"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            Frame::none()
+                .fill(BG_WHITE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(12.0))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 6.0),
+                    blur: 20.0,
+                    spread: 0.0,
+                    color: Color32::from_rgba_unmultiplied(15, 23, 42, 64),
+                })
+                .inner_margin(egui::Margin::symmetric(18.0, 16.0))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w - 36.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Có bản cập nhật mới")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Frame::none()
+                                    .fill(Color32::from_rgb(239, 246, 255))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgb(191, 219, 254),
+                                    ))
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("v{}", info.version))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(BLUE_ACCENT),
+                                        );
+                                    });
+                            });
+                        });
+
+                        let size_txt = if info.setup_size > 0 {
+                            format!(" • {:.1} MB", info.setup_size as f64 / (1024.0 * 1024.0))
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Hiện tại: v{APP_VERSION}  →  Mới nhất: v{}{size_txt}",
+                                info.version
+                            ))
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                        );
+
+                        if !info.notes.is_empty() {
+                            Frame::none()
+                                .fill(BG_LIGHT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .max_height(130.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&info.notes)
+                                                        .size(11.5)
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                });
+                        }
+
+                        if let Some((done, total)) = state.update_downloading {
+                            let frac = if total > 0 {
+                                (done as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let done_mb = done as f64 / (1024.0 * 1024.0);
+                            let total_mb = total as f64 / (1024.0 * 1024.0);
+                            let pct = (frac * 100.0).round() as u32;
+                            let progress_txt = if total > 0 {
+                                format!("Đang tải bộ cài... {done_mb:.1} / {total_mb:.1} MB ({pct}%)")
+                            } else {
+                                format!("Đang tải bộ cài... {done_mb:.1} MB")
+                            };
+                            ui.label(
+                                RichText::new(progress_txt)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(BLUE_ACCENT),
+                            );
+                            let (bar_r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 8.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_r,
+                                Rounding::same(4.0),
+                                Color32::from_rgb(226, 232, 240),
+                            );
+                            let fill_w = (bar_r.width() * frac).max(8.0);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height())),
+                                Rounding::same(4.0),
+                                BLUE_ACCENT,
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Tải xong sẽ tự mở trình cài đặt ProMirror (vui lòng bấm Yes nếu Windows hỏi quyền Admin).",
+                                )
+                                .size(11.0)
+                                .color(TEXT_SECTION),
+                            );
+                        } else {
+                            if let Some(ref err) = state.update_error {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(220, 38, 38)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let half_w = ((ui.available_width() - 8.0) * 0.5).max(100.0);
+                                let primary_lbl = if info.setup_url.is_some() {
+                                    "Cập nhật ngay"
+                                } else {
+                                    "Tải trên GitHub"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(primary_lbl)
+                                                .strong()
+                                                .size(12.5)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(BLUE_ACCENT)
+                                        .rounding(Rounding::same(8.0))
+                                        .min_size(Vec2::new(half_w, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if info.setup_url.is_some() {
+                                        state.update_error = None;
+                                        actions.start_update_download = Some(info.clone());
+                                    } else {
+                                        actions.open_update_url = Some(info.html_url.clone());
+                                        state.update_prompt = None;
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Để sau")
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgb(241, 245, 249))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(8.0))
+                                        .min_size(Vec2::new(half_w, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.update_prompt = None;
+                                    state.update_error = None;
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                let skip_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Bỏ qua bản này")
+                                            .size(11.5)
+                                            .underline()
+                                            .color(TEXT_SECTION),
+                                    )
+                                    .sense(Sense::click()),
+                                );
+                                if skip_resp.clicked() {
+                                    actions.skip_update_version = Some(info.version.clone());
+                                    state.update_prompt = None;
+                                    state.update_error = None;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let gh_resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Xem trên GitHub")
+                                                .size(11.5)
+                                                .underline()
+                                                .color(BLUE_ACCENT),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if gh_resp.clicked() {
+                                        actions.open_update_url = Some(info.html_url.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
         });
 }
 

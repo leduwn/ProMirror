@@ -22,6 +22,7 @@ mod native_usb;
 mod presenter;
 mod swapchain;
 mod ui;
+mod updater;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
@@ -83,6 +84,10 @@ use crate::ui::{
     bezel_inner_ratios, compute_mirror_layout, configure_light_theme, ipad_bezel_padding,
     render_ui, AppState, DeviceBezel, ScreenPage, UiActions, UsbGuideStage, CARD_SHADOW_PAD,
     TOOLBAR_LANDSCAPE_OPEN_H, TOOLBAR_PORTRAIT_CLOSED_W, TOOLBAR_PORTRAIT_OPEN_W, TOP_PILL_BAND_H,
+};
+use crate::updater::{
+    launch_installer_elevated, open_url_in_browser, spawn_download_installer, spawn_update_check,
+    DownloadProgress, ReleaseInfo, UpdateCheckResult, CURRENT_VERSION,
 };
 
 const MAX_DEVICE_WINDOWS: usize = 4;
@@ -698,6 +703,12 @@ struct ProMirrorApp {
     driver_poll_until: Option<Instant>,
     last_driver_poll: Instant,
 
+    // GitHub Releases Auto-Update background state
+    update_check_rx: Option<mpsc::Receiver<(bool, UpdateCheckResult)>>,
+    update_download: Option<(ReleaseInfo, Arc<DownloadProgress>)>,
+    startup_update_checked: bool,
+    startup_update_due: Instant,
+
     metrics: LogSink,
     awake: bool,
     start_time: Instant,
@@ -752,6 +763,10 @@ impl ProMirrorApp {
             auto_driver_attempted: false,
             driver_poll_until: None,
             last_driver_poll: now,
+            update_check_rx: None,
+            update_download: None,
+            startup_update_checked: false,
+            startup_update_due: now + Duration::from_secs(2),
             metrics: diagnostics::metrics_log(),
             awake: false,
             start_time: now,
@@ -1433,6 +1448,61 @@ impl ProMirrorApp {
                     Err(e) => {
                         if let Some(slot) = self.slots.first_mut() {
                             slot.state.set_toast(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. GitHub Releases Auto-Update background trigger & polling
+        if !self.startup_update_checked && Instant::now() >= self.startup_update_due {
+            self.startup_update_checked = true;
+            if self.shared_config.auto_check_update {
+                self.start_update_check(false);
+            }
+        }
+        if let Some(rx) = self.update_check_rx.as_ref() {
+            if let Ok((manual, res)) = rx.try_recv() {
+                self.update_check_rx = None;
+                primary_dirty = true;
+                if let Some(slot) = self.slots.first_mut() {
+                    slot.state.update_checking = false;
+                    match res {
+                        UpdateCheckResult::UpToDate(ver) => {
+                            slot.state.update_status_text = Some(format!(
+                                "Bạn đang dùng phiên bản mới nhất (v{CURRENT_VERSION})."
+                            ));
+                            if manual {
+                                slot.state.set_toast(format!(
+                                    "ProMirror v{ver} là phiên bản mới nhất!"
+                                ));
+                            }
+                        }
+                        UpdateCheckResult::Available(info) => {
+                            let skipped = !manual
+                                && !self.shared_config.skipped_update_version.is_empty()
+                                && self.shared_config.skipped_update_version == info.version;
+                            slot.state.update_status_text = Some(format!(
+                                "Đã có bản mới v{} (hiện tại v{CURRENT_VERSION}).",
+                                info.version
+                            ));
+                            if !skipped {
+                                tracing::info!(
+                                    current = CURRENT_VERSION,
+                                    latest = %info.version,
+                                    "newer ProMirror GitHub Release available; prompting user"
+                                );
+                                slot.state.update_error = None;
+                                slot.state.update_prompt = Some(info);
+                            }
+                        }
+                        UpdateCheckResult::Error(err) => {
+                            tracing::debug!(error = %err, "update check failed");
+                            if manual {
+                                slot.state.update_status_text =
+                                    Some(format!("Không kiểm tra được: {err}"));
+                                slot.state.set_toast("Không thể kết nối GitHub để kiểm tra cập nhật");
+                            }
                         }
                     }
                 }
@@ -2432,6 +2502,24 @@ impl ProMirrorApp {
                 primary.window.request_redraw();
             }
         }
+        if actions.check_update_manual {
+            self.start_update_check(true);
+        }
+        if let Some(info) = actions.start_update_download {
+            self.start_update_download(info);
+        }
+        if let Some(ver) = actions.skip_update_version {
+            self.shared_config.skipped_update_version = ver.clone();
+            self.sync_shared_config_to_slots();
+            if let Some(primary) = self.slots.first_mut() {
+                primary
+                    .state
+                    .set_toast(format!("Đã bỏ qua thông báo cho bản v{ver}"));
+            }
+        }
+        if let Some(url) = actions.open_update_url {
+            open_url_in_browser(&url);
+        }
         if let Some(new_dev) = actions.audio_device_changed {
             if let Some(old) = self.audio_engine.take() {
                 old.stop();
@@ -2505,6 +2593,7 @@ impl ProMirrorApp {
     /// Takes in what the other threads and processes report, and does the regular upkeep.
     fn poll_events(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_bridge_events();
+        self.poll_update_download(event_loop);
         self.place_streams(event_loop);
         self.poll_video_events(event_loop);
         for slot in &mut self.slots {
@@ -2513,6 +2602,82 @@ impl ProMirrorApp {
         if self.last_housekeeping.elapsed() >= HOUSEKEEPING {
             self.last_housekeeping = Instant::now();
             self.housekeeping(event_loop);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_check_rx.is_some() || self.update_download.is_some() {
+            return;
+        }
+        if let Some(primary) = self.slots.first_mut() {
+            primary.state.update_checking = true;
+            if manual {
+                primary.state.update_status_text = Some("Đang kiểm tra GitHub Releases...".into());
+            }
+            primary.redraw();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_check_rx = Some(rx);
+        spawn_update_check(manual, tx, self.proxy.clone());
+    }
+
+    fn start_update_download(&mut self, info: ReleaseInfo) {
+        if self.update_download.is_some() {
+            return;
+        }
+        let progress = DownloadProgress::new(info.setup_size);
+        if let Some(primary) = self.slots.first_mut() {
+            primary.state.update_downloading = Some((0, info.setup_size));
+            primary.state.update_error = None;
+            primary.redraw();
+        }
+        spawn_download_installer(info.clone(), progress.clone(), self.proxy.clone());
+        self.update_download = Some((info, progress));
+    }
+
+    fn poll_update_download(&mut self, event_loop: &ActiveEventLoop) {
+        let Some((info, progress)) = self.update_download.as_ref() else {
+            return;
+        };
+        let done_bytes = progress.downloaded.load(Ordering::Relaxed);
+        let total_bytes = progress.total.load(Ordering::Relaxed);
+        if let Some(primary) = self.slots.first_mut() {
+            if primary.state.update_downloading != Some((done_bytes, total_bytes)) {
+                primary.state.update_downloading = Some((done_bytes, total_bytes));
+                primary.redraw();
+            }
+        }
+        let finished = progress.result.lock().ok().and_then(|mut r| r.take());
+        let Some(outcome) = finished else {
+            return;
+        };
+        let release_title = info.title.clone();
+        self.update_download = None;
+        match outcome {
+            Ok(exe_path) => {
+                tracing::info!(path = %exe_path.display(), "update installer downloaded; launching");
+                match launch_installer_elevated(&exe_path) {
+                    Ok(()) => {
+                        self.shared_config.save();
+                        event_loop.exit();
+                    }
+                    Err(err) => {
+                        if let Some(primary) = self.slots.first_mut() {
+                            primary.state.update_downloading = None;
+                            primary.state.update_error = Some(err);
+                            primary.redraw();
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(release = %release_title, error = %err, "update download failed");
+                if let Some(primary) = self.slots.first_mut() {
+                    primary.state.update_downloading = None;
+                    primary.state.update_error = Some(err);
+                    primary.redraw();
+                }
+            }
         }
     }
 

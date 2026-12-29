@@ -29,6 +29,9 @@
   - Khởi chạy trên **MMCSS `Pro Audio` (`AVRT_PRIORITY_CRITICAL`)** với chu kỳ `IAudioClient3` thấp tới `2.67 ms`, tự hồi phục sau Sleep/Wake.
   - Bộ đệm **Jitter 2 tầng** (khởi động an toàn 3 giây đầu → tự hạ sàn khi mạng Wi-Fi/USB ổn định), **Catmull-Rom Adaptive Resampler** hồi trễ mượt không méo tiếng, và bộ hook xử lý gói mất UDP/RTCP với crossfade không tách/lụp bụp.
   - Hỗ trợ chọn trực tiếp thiết bị phát âm thanh (Loa, Tai nghe, **VB-Cable `CABLE Input`**).
+- **Tự động kiểm tra & cập nhật từ GitHub Releases**:
+  - Mặc định tự kiểm tra phiên bản mới mỗi khi mở ứng dụng (có tuỳ chọn bật/tắt trong *Cài đặt chung* và nút *Kiểm tra cập nhật ngay*).
+  - Khi có phiên bản mới sẽ **hỏi xác nhận người dùng trước** (hiển thị ghi chú bản cập nhật, các nút *Cập nhật ngay / Để sau / Bỏ qua bản này*), tải trực tiếp bộ cài `.exe` bằng WinHTTP có thanh tiến trình và tự khởi chạy trình cài đặt cập nhật.
 - **4 Camera ảo độc lập (`ProMirror Video 1..4`)**:
   - Xuất trực tiếp NV12/YUY2 trên GPU không mất màu qua RGB trung gian; có công tắc **Bật / Tắt** trong Cài đặt để giải phóng 100% tài nguyên khi không dùng.
 
@@ -40,8 +43,8 @@ Tải bản phát hành mới nhất tại trang [**Releases**](https://github.c
 
 | Gói phát hành | Mô tả |
 | :--- | :--- |
-| **`ProMirror_Setup_v2.5.8.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour + bật Automatic, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
-| **`ProMirror-Portable-v2.5.8.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), chạy được AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust Multi-NIC mDNS. |
+| **`ProMirror_Setup_v2.5.9.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour + bật Automatic, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
+| **`ProMirror-Portable-v2.5.9.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), chạy được AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust Multi-NIC mDNS. |
 
 ### Phím tắt nhanh
 | Phím tắt | Chức năng |
@@ -106,7 +109,7 @@ ProMirror/
 ```powershell
 Set-Location rust-engine
 
-# 1. Chạy toàn bộ bộ kiểm thử tự động (111 tests, bao gồm shader HLSL D3D11 & RFC 6762 mDNS)
+# 1. Chạy toàn bộ bộ kiểm thử tự động (113 tests, bao gồm shader HLSL D3D11, RFC 6762 mDNS & GitHub Updater)
 cargo test --workspace --exclude promirror-airplay-bridge
 
 # 2. Biên dịch ứng dụng chính 64-bit (Release)
@@ -123,6 +126,7 @@ cargo build --release -p promirror-vcam
 
 ## Nhật ký phiên bản gần đây
 
+- **`v2.5.9`**: Tích hợp tính năng **tự động kiểm tra & cập nhật trực tiếp từ GitHub Releases** bằng WinHTTP native (mặc định bật, tuỳ chọn bật/tắt trong *Cài đặt chung*, luôn **hỏi xác nhận người dùng trước** kèm ghi chú phiên bản, thanh tiến trình tải trực tiếp & tự khởi chạy bộ cài nâng cấp).
 - **`v2.5.8`**: Nâng cấp hệ thống phát hiện AirPlay 2 tầng tự phục hồi (ưu tiên Apple Bonjour + kiểm tra socket `DNSServiceRefSockFD` sống/chết + tự động fallback sang **Pure-Rust Multi-NIC mDNS RFC 6762/6763** hỗ trợ truy vấn unicast `QU` & đa card Wi-Fi/LAN/Hotspot); thêm `sc config "Bonjour Service" start= auto` trong bộ cài.
 - **`v2.5.7`**: Nâng cấp toàn diện luồng âm thanh (sửa bộ đếm overdue + crossfade PLC 1,1 ms, đệm UDP 1 MiB, WASAPI `AVRT_PRIORITY_CRITICAL` + chu kỳ `2 ms`, tự hạ trễ sau Sleep/Wake, Jitter 2 tầng & hồi trễ nhanh gấp đôi).
 - **`v2.5.6`**: Kết nối trực tiếp chế độ màu `Rực rỡ / Tiêu chuẩn` và đủ 5 thanh kéo GPU (thêm Nhiệt độ màu & Độ nét CAS) vào Output & VCam; đồng nhất toán học màu BT.709; khoá cửa sổ Output đúng tỉ lệ gốc pixel chẵn (`exact_native_even_bounds`) và gỡ thu nhỏ 2 lần.
