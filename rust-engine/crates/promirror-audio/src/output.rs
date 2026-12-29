@@ -16,8 +16,8 @@ const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
 
-/// Shorter periods wake the CPU more often without a latency gain anyone can hear.
-const MIN_PERIOD_MS: u32 = 3;
+/// Allow 2.67 ms (128 frames @ 48 kHz) on modern HDA/USB audio drivers without burning CPU on 1 ms wakes.
+const MIN_PERIOD_MS: u32 = 2;
 const LEGACY_BUFFER_100NS: i64 = 200_000;
 
 pub struct Output {
@@ -71,12 +71,37 @@ impl Output {
         client.GetSharedModeEnginePeriod(format.0, &mut default, &mut step, &mut min, &mut max)?;
         let floor = format.rate() * MIN_PERIOD_MS / 1000;
         let period = floor.next_multiple_of(step.max(1)).clamp(min, default.max(min));
-        client.InitializeSharedAudioStream(
+        tracing::info!(
+            rate = format.rate(),
+            min_frames = min,
+            default_frames = default,
+            step_frames = step,
+            chosen_frames = period,
+            "WASAPI IAudioClient3 engine periods"
+        );
+        if let Err(first_err) = client.InitializeSharedAudioStream(
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             period,
             format.0,
             None,
-        )?;
+        ) {
+            if period != default && default > 0 {
+                tracing::info!(
+                    ?first_err,
+                    default_frames = default,
+                    "short WASAPI period locked by another app; retrying IAudioClient3 default period"
+                );
+                let client2: IAudioClient3 = device.Activate(CLSCTX_ALL, None)?;
+                client2.InitializeSharedAudioStream(
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    default,
+                    format.0,
+                    None,
+                )?;
+                return Ok((client2.into(), default, format));
+            }
+            return Err(first_err);
+        }
         Ok((client.into(), period, format))
     }
 

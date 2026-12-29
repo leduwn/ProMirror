@@ -8,8 +8,11 @@ use crate::latency::DelayTrend;
 const PEAK_SECONDS: usize = 20;
 /// Silence longer than this is a pause in playback, not a late packet.
 const PAUSE_MS: f64 = 150.0;
-const MARGIN_MS: f64 = 4.0;
-const MAX_JITTER_MS: f64 = 95.0;
+const MARGIN_MS: f64 = 2.5;
+const MAX_JITTER_MS: f64 = 85.0;
+/// Hold the startup safety floor for this many seconds while observing real network jitter,
+/// then relax smoothly to `steady_floor_ms` so calm Wi-Fi / USB networks stay ultra-low latency.
+const WARMUP_MS: f64 = 3_000.0;
 
 pub struct JitterTarget {
     trend: DelayTrend<2>,
@@ -19,19 +22,29 @@ pub struct JitterTarget {
     /// Worst lateness in each of the last seconds.
     peaks: [f64; PEAK_SECONDS],
     second: u64,
-    floor_ms: f64,
+    startup_floor_ms: f64,
+    steady_floor_ms: f64,
 }
 
 impl JitterTarget {
     /// `floor_ms` is the least lateness to allow for, before any has been observed.
     pub fn new(floor_ms: f64) -> Self {
+        Self::with_floors(floor_ms, floor_ms)
+    }
+
+    /// Uses `startup_floor_ms` during the first 3 seconds before network jitter is measured,
+    /// then relaxes to `steady_floor_ms` when the network is calm while still expanding up to
+    /// `MAX_JITTER_MS` whenever real jitter occurs.
+    pub fn with_floors(startup_floor_ms: f64, steady_floor_ms: f64) -> Self {
+        let steady = steady_floor_ms.min(startup_floor_ms).max(1.0);
         Self {
             trend: DelayTrend::new(PAUSE_MS),
             media_ms: 0.0,
             packet_ms: 0.0,
             peaks: [0.0; PEAK_SECONDS],
             second: 0,
-            floor_ms,
+            startup_floor_ms: startup_floor_ms.max(steady),
+            steady_floor_ms: steady,
         }
     }
 
@@ -67,7 +80,12 @@ impl JitterTarget {
                 second = p;
             }
         }
-        let jitter = second.clamp(self.floor_ms, MAX_JITTER_MS);
+        let floor = if self.media_ms < WARMUP_MS {
+            self.startup_floor_ms
+        } else {
+            self.steady_floor_ms
+        };
+        let jitter = second.clamp(floor, MAX_JITTER_MS);
         read_ms + self.packet_ms / 2.0 + jitter + MARGIN_MS
     }
 }
@@ -221,5 +239,21 @@ mod tests {
             "expected periodic 55ms Wi-Fi bursts to raise target, got {:.1}ms",
             j.target_ms(10.0)
         );
+    }
+
+    #[test]
+    fn calm_wifi_and_usb_relax_below_startup_floor_after_warmup() {
+        let mut wifi = JitterTarget::with_floors(14.0, 8.0);
+        for i in 0..100 {
+            wifi.on_packet(i as f64 * 10.88 + 2.0, 10.88);
+        }
+        let warm = wifi.target_ms(2.67);
+        for i in 100..500 {
+            wifi.on_packet(i as f64 * 10.88 + 2.0, 10.88);
+        }
+        let steady = wifi.target_ms(2.67);
+        assert!(warm >= 24.0, "expected safe startup floor, got {warm:.1}ms");
+        assert!(steady < warm - 5.0, "expected calm Wi-Fi to relax ({warm:.1} -> {steady:.1}ms)");
+        assert!(steady < 20.0, "expected ultra-low steady Wi-Fi target, got {steady:.1}ms");
     }
 }

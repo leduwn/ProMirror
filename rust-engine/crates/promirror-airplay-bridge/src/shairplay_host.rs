@@ -288,21 +288,26 @@ type FnRaopBufferDequeue =
 
 static ORIG_RAOP_BUFFER_DEQUEUE: OnceLock<FnRaopBufferDequeue> = OnceLock::new();
 
-/// Maximum time to wait for an RTCP UDP audio retransmission before skipping that 1 lost packet
-/// instead of letting `libshairplay-1.dll` stall for 32 packets (348 ms).
-const AUDIO_RESEND_MAX_WAIT: Duration = Duration::from_millis(28);
-const AUDIO_MISSING_POLL_SLEEP: Duration = Duration::from_millis(2);
+/// Expected RAOP AAC-ELD audio packet interval (~10.88 ms for 480 frames @ 44.1 kHz).
+/// Only start the RTCP resend deadline once a packet is actually overdue beyond this cadence.
+const AUDIO_EXPECTED_CADENCE: Duration = Duration::from_millis(12);
+/// Maximum time to wait AFTER a packet is overdue for RTCP UDP retransmission before skipping
+/// that 1 lost packet instead of letting `libshairplay-1.dll` stall for 32 packets (348 ms).
+const AUDIO_RESEND_MAX_WAIT: Duration = Duration::from_millis(24);
+const AUDIO_MISSING_POLL_SLEEP: Duration = Duration::from_millis(1);
 
 thread_local! {
+    static LAST_DEQUEUE_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     static DEQUEUE_MISSING_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     static DEQUEUE_FORCED_CONCEAL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Replaces the `call raop_buffer_dequeue` inside `libshairplay-1.dll!raop_rtp_thread_audio`:
-/// 1. Kills the 100% CPU busy-spin on `CriticalSection` when a single UDP packet is missing
-///    (sleeping 2 ms yields immediately to `raop_rtp_thread_udp` so the retransmit is received).
-/// 2. Caps missing-packet wait at 28 ms instead of 32 packets (348 ms), preventing massive audio
-///    stalls followed by 32-packet bursts.
+/// 1. Kills the 100% CPU busy-spin on `CriticalSection` when waiting for the next packet
+///    (sleeping 1 ms yields cleanly to `raop_rtp_thread_udp` with minimal polling jitter).
+/// 2. Starts the 24 ms RTCP retransmit window only once the next packet is genuinely overdue
+///    (past the normal 10.88 ms cadence), preventing premature skips on healthy Wi-Fi while
+///    still capping real packet loss at ~36 ms instead of `libshairplay`'s 348 ms freeze.
 unsafe extern "C" fn hooked_raop_buffer_dequeue(
     raop_buf: *mut c_void,
     length: *mut c_int,
@@ -312,7 +317,9 @@ unsafe extern "C" fn hooked_raop_buffer_dequeue(
         return std::ptr::null_mut();
     };
     let ptr = orig(raop_buf, length, no_resend);
+    let now = Instant::now();
     if !ptr.is_null() {
+        LAST_DEQUEUE_AT.with(|t| t.set(Some(now)));
         DEQUEUE_MISSING_SINCE.with(|s| s.set(None));
         DEQUEUE_FORCED_CONCEAL.with(|f| f.set(false));
         return ptr;
@@ -320,21 +327,27 @@ unsafe extern "C" fn hooked_raop_buffer_dequeue(
     if no_resend != 0 {
         return std::ptr::null_mut();
     }
-    let now = Instant::now();
-    let started = DEQUEUE_MISSING_SINCE.with(|s| match s.get() {
-        Some(t) => t,
-        None => {
-            s.set(Some(now));
-            now
-        }
+    let overdue = LAST_DEQUEUE_AT.with(|t| match t.get() {
+        Some(last) => now.duration_since(last) >= AUDIO_EXPECTED_CADENCE,
+        None => true,
     });
-    if now.duration_since(started) >= AUDIO_RESEND_MAX_WAIT {
-        DEQUEUE_MISSING_SINCE.with(|s| s.set(None));
-        let forced = orig(raop_buf, length, 1);
-        if !forced.is_null() {
-            DEQUEUE_FORCED_CONCEAL.with(|f| f.set(true));
+    if overdue {
+        let started = DEQUEUE_MISSING_SINCE.with(|s| match s.get() {
+            Some(t) => t,
+            None => {
+                s.set(Some(now));
+                now
+            }
+        });
+        if now.duration_since(started) >= AUDIO_RESEND_MAX_WAIT {
+            DEQUEUE_MISSING_SINCE.with(|s| s.set(None));
+            let forced = orig(raop_buf, length, 1);
+            if !forced.is_null() {
+                LAST_DEQUEUE_AT.with(|t| t.set(Some(now)));
+                DEQUEUE_FORCED_CONCEAL.with(|f| f.set(true));
+            }
+            return forced;
         }
-        return forced;
     }
     // Yield CPU + CriticalSection cleanly so `raop_rtp_thread_udp` can enqueue the missing packet.
     thread::sleep(AUDIO_MISSING_POLL_SLEEP);
@@ -435,33 +448,52 @@ unsafe extern "C" fn cb_audio_process(
         buf.reserve(slice.len());
         let frame_bytes = ch * 2;
         let frames = slice.len() / frame_bytes;
-        const FADE_FRAMES: usize = 32; // ~0.7 ms click-free edge ramp
+        const CROSSFADE_FRAMES: usize = 48; // ~1.1 ms click-free crossfade across a skipped packet
 
         if concealed && ch >= 2 {
-            // Smoothly decay from the previous packet's last sample to zero (no hard step click).
+            // `orig(raop_buf, length, 1)` skipped the lost packet and returned the NEXT valid
+            // decoded packet. Crossfade smoothly from `prev` into this valid packet so we preserve
+            // 100% of the recovered audio with zero hard-step click and zero extra silence hole!
             let prev = plc.as_ref().map_or([0i16, 0], |p| p.0);
+            let mut last = [0i16; 2];
             for f in 0..frames {
-                let (l, r) = if f < FADE_FRAMES {
-                    let t = 1.0f32 - (f as f32 + 1.0) / (FADE_FRAMES as f32 + 1.0);
-                    (((prev[0] as f32) * t * gain).round() as i16, ((prev[1] as f32) * t * gain).round() as i16)
+                let base = f * frame_bytes;
+                let s0 = i16::from_le_bytes([slice[base], slice[base + 1]]) as f32 * gain;
+                let s1 = i16::from_le_bytes([slice[base + 2], slice[base + 3]]) as f32 * gain;
+                let (l, r) = if f < CROSSFADE_FRAMES {
+                    let t = (f as f32 + 1.0) / (CROSSFADE_FRAMES as f32 + 1.0);
+                    let pl = prev[0] as f32 * gain;
+                    let pr = prev[1] as f32 * gain;
+                    (
+                        (pl + (s0 - pl) * t).round().clamp(-32768.0, 32767.0) as i16,
+                        (pr + (s1 - pr) * t).round().clamp(-32768.0, 32767.0) as i16,
+                    )
                 } else {
-                    (0i16, 0i16)
+                    (
+                        s0.round().clamp(-32768.0, 32767.0) as i16,
+                        s1.round().clamp(-32768.0, 32767.0) as i16,
+                    )
                 };
+                last = [l, r];
                 buf.extend_from_slice(&l.to_le_bytes());
                 buf.extend_from_slice(&r.to_le_bytes());
-                for _ in 2..ch {
-                    buf.extend_from_slice(&0i16.to_le_bytes());
+                for c in 2..ch {
+                    let off = base + c * 2;
+                    let sc = ((i16::from_le_bytes([slice[off], slice[off + 1]]) as f32) * gain)
+                        .round()
+                        .clamp(-32768.0, 32767.0) as i16;
+                    buf.extend_from_slice(&sc.to_le_bytes());
                 }
             }
             if let Some(ref mut p) = plc {
-                p.0 = [0, 0];
-                p.1 = true;
+                p.0 = last;
+                p.1 = false;
             }
         } else {
             let mut last = [0i16; 2];
             for f in 0..frames {
-                let ramp = if need_fade_in && f < FADE_FRAMES {
-                    (f as f32 + 1.0) / (FADE_FRAMES as f32 + 1.0)
+                let ramp = if need_fade_in && f < CROSSFADE_FRAMES {
+                    (f as f32 + 1.0) / (CROSSFADE_FRAMES as f32 + 1.0)
                 } else {
                     1.0
                 };

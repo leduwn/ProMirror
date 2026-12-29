@@ -102,9 +102,12 @@ impl StereoRing {
 const SPLICE_FRAMES: usize = 224;
 /// Volume changes and the first sound after silence are ramped over this long.
 const RAMP_MS: f32 = 4.0;
-/// Speed correction per ms of buffer error: an error shrinks with a time constant of 5 s.
-const DRIFT_PER_MS: f64 = 0.0002;
-const DRIFT_SMOOTHING_MS: f64 = 500.0;
+/// Speed correction per ms of buffer error:
+/// - Draining excess backlog (`err_ms > 0`): faster imperceptible catch-up (~2.8 s time constant, max +0.6%).
+/// - Refilling low buffer (`err_ms < 0`): gentle refill (~5 s time constant, min -0.35%).
+const DRIFT_PER_MS_DRAIN: f64 = 0.00035;
+const DRIFT_PER_MS_FILL: f64 = 0.0002;
+const DRIFT_SMOOTHING_MS: f64 = 350.0;
 /// How fast sound that stops abruptly dies away, per sample: gone after about 4 ms.
 const TAIL_DECAY: f32 = 0.97;
 
@@ -200,14 +203,15 @@ impl AdaptiveResampler {
             self.smooth_drift = 1.0;
             self.gain = 0.0;
             self.primed = true;
-        } else if ring.len() > start + frames(self.target_fill_ms.max(55.0)) {
+        } else if ring.len() > start + frames(self.target_fill_ms.clamp(35.0, 50.0)) {
             // Far more than jitter explains: the backlog of a stall. Waiting for the speed
             // correction to absorb it would leave the sound late for many seconds.
             ring.skip_blended(ring.len() - start);
         }
 
         let err_ms = ring.len() as f64 * 1000.0 / in_r - self.target_fill_ms;
-        let desired_drift = (1.0 + err_ms * DRIFT_PER_MS).clamp(0.996, 1.004);
+        let slope = if err_ms > 0.0 { DRIFT_PER_MS_DRAIN } else { DRIFT_PER_MS_FILL };
+        let desired_drift = (1.0 + err_ms * slope).clamp(0.9965, 1.006);
         let elapsed_ms = out.len() as f64 * 1000.0 / out_r;
         self.smooth_drift +=
             (desired_drift - self.smooth_drift) * (elapsed_ms / DRIFT_SMOOTHING_MS).min(1.0);

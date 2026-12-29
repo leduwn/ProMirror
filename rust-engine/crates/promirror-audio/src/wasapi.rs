@@ -36,13 +36,19 @@ pub const BRIDGE_SOURCE: u32 = 1;
 /// Stream ids of phones connected by cable, whose sound arrives evenly.
 const USB_SOURCES: std::ops::Range<u32> = 10_000..20_000;
 
-/// Lateness to allow for before any has been measured.
-const WIFI_JITTER_MS: f64 = 20.0;
-const USB_JITTER_MS: f64 = 5.0;
+/// Lateness to allow for before any has been measured (`startup`) vs steady-state calm floor.
+const WIFI_STARTUP_JITTER_MS: f64 = 14.0;
+const WIFI_STEADY_JITTER_MS: f64 = 8.0;
+const USB_STARTUP_JITTER_MS: f64 = 3.5;
+const USB_STEADY_JITTER_MS: f64 = 2.0;
 /// A source that has sent nothing for this long no longer competes for the output.
 const SOURCE_SILENT_MS: f64 = 500.0;
 /// The sound card always has at least this much queued.
-const MIN_QUEUED_MS: f64 = 5.0;
+const MIN_QUEUED_MS: f64 = 4.0;
+/// Ignore OS sleep/hibernate wake gaps when counting late WASAPI wakes.
+const SLEEP_GAP_MS: f64 = 500.0;
+/// Step `periods` back down after this long of clean on-time wakes.
+const PERIOD_RECOVERY_SECS: u64 = 30;
 const EVENT_TIMEOUT_MS: u32 = 50;
 const DEAD_DEVICE_MS: u32 = 1_000;
 
@@ -310,9 +316,11 @@ unsafe fn play_on_device(
     );
 
     // Data is queued for this many periods, so the thread may be that much late.
-    let mut periods = (MIN_QUEUED_MS / output.period_ms()).ceil().max(1.0) as u32;
+    let base_periods = (MIN_QUEUED_MS / output.period_ms()).ceil().max(1.0) as u32;
+    let mut periods = base_periods;
     let mut late_wakes = 0;
     let mut late_since = Instant::now();
+    let mut healthy_since = Instant::now();
     let mut last_fill = Instant::now();
     let mut missed_events = 0;
     output.start(periods)?;
@@ -335,9 +343,11 @@ unsafe fn play_on_device(
 
         let queue_frames = (periods * output.period_frames).min(output.buffer_frames);
         let queue_ms = queue_frames as f64 * 1000.0 / out_rate as f64;
-        if last_fill.elapsed().as_secs_f64() * 1000.0 > queue_ms + output.period_ms() {
-            // The device wanted more than was queued before this thread got to run. If the PC keeps doing that, trade
-            // one period of latency for sound without gaps.
+        let elapsed_ms = last_fill.elapsed().as_secs_f64() * 1000.0;
+        if elapsed_ms > queue_ms + output.period_ms() && elapsed_ms < SLEEP_GAP_MS {
+            // The device wanted more than was queued before this thread got to run. Ignore OS
+            // sleep/resume gaps so waking from sleep never permanently inflates latency.
+            healthy_since = Instant::now();
             if late_since.elapsed() > Duration::from_secs(10) {
                 late_since = Instant::now();
                 late_wakes = 0;
@@ -348,6 +358,16 @@ unsafe fn play_on_device(
                 late_wakes = 0;
                 tracing::info!(periods, "audio thread runs late; queueing more");
             }
+        } else if elapsed_ms >= SLEEP_GAP_MS {
+            // Resumed from OS sleep/hibernate: reset timers cleanly without ratcheting latency.
+            late_wakes = 0;
+            late_since = Instant::now();
+            healthy_since = Instant::now();
+        } else if periods > base_periods && healthy_since.elapsed() >= Duration::from_secs(PERIOD_RECOVERY_SECS) {
+            // Audio thread has run on time continuously: recover low latency step by step.
+            periods -= 1;
+            healthy_since = Instant::now();
+            tracing::info!(periods, "audio thread healthy; lowering device queue back down");
         }
         last_fill = Instant::now();
 
@@ -474,8 +494,8 @@ impl Player {
         Self {
             consumer,
             ring: StereoRing::new(16384), // ~370 ms at 44.1 kHz
-            resampler: AdaptiveResampler::new(28.0),
-            jitter: JitterTarget::new(WIFI_JITTER_MS),
+            resampler: AdaptiveResampler::new(22.0),
+            jitter: JitterTarget::with_floors(WIFI_STARTUP_JITTER_MS, WIFI_STEADY_JITTER_MS),
             in_rate: 44100,
             source: 0,
             heard: Vec::with_capacity(8),
@@ -495,7 +515,7 @@ impl Player {
                     if hdr._reserved != self.bridge_audio_id {
                         self.bridge_audio_id = hdr._reserved;
                         if self.source == BRIDGE_SOURCE {
-                            self.restart(WIFI_JITTER_MS);
+                            self.restart(WIFI_STARTUP_JITTER_MS, WIFI_STEADY_JITTER_MS);
                         }
                     }
                     let rate = if hdr.width_or_rate >= 8000 { hdr.width_or_rate } else { 44100 };
@@ -542,7 +562,11 @@ impl Player {
         let audible = select_audible(focus, self.source, self.heard.iter().map(|(s, _)| *s));
         if audible != self.source {
             self.source = audible;
-            self.restart(if USB_SOURCES.contains(&audible) { USB_JITTER_MS } else { WIFI_JITTER_MS });
+            if USB_SOURCES.contains(&audible) {
+                self.restart(USB_STARTUP_JITTER_MS, USB_STEADY_JITTER_MS);
+            } else {
+                self.restart(WIFI_STARTUP_JITTER_MS, WIFI_STEADY_JITTER_MS);
+            }
         }
         if source != audible {
             return;
@@ -559,10 +583,10 @@ impl Player {
         control.telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn restart(&mut self, jitter_floor_ms: f64) {
+    fn restart(&mut self, startup_floor_ms: f64, steady_floor_ms: f64) {
         self.ring.clear();
         self.resampler.reset();
-        self.jitter = JitterTarget::new(jitter_floor_ms);
+        self.jitter = JitterTarget::with_floors(startup_floor_ms, steady_floor_ms);
     }
 
     fn render(
@@ -648,6 +672,10 @@ impl Drop for ProAudioMmcssGuard {
 }
 
 unsafe fn enter_pro_audio_mmcss() -> ProAudioMmcssGuard {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     let dll: Vec<u16> = OsStr::new("avrt.dll").encode_wide().chain(Some(0)).collect();
     let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
         return ProAudioMmcssGuard {
@@ -656,6 +684,7 @@ unsafe fn enter_pro_audio_mmcss() -> ProAudioMmcssGuard {
         };
     };
     let set_fn = GetProcAddress(hmod, windows::core::s!("AvSetMmThreadCharacteristicsW"));
+    let prio_fn = GetProcAddress(hmod, windows::core::s!("AvSetMmThreadPriority"));
     let rev_fn = GetProcAddress(hmod, windows::core::s!("AvRevertMmThreadCharacteristics"));
     if let (Some(set_p), Some(rev_p)) = (set_fn, rev_fn) {
         let set: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void =
@@ -667,6 +696,14 @@ unsafe fn enter_pro_audio_mmcss() -> ProAudioMmcssGuard {
             .collect();
         let mut idx = 0u32;
         let handle = set(task.as_ptr(), &mut idx);
+        if !handle.is_null() {
+            if let Some(pp) = prio_fn {
+                // AVRT_PRIORITY_CRITICAL = 2: prevents GPU/browser/OS spikes from starving WASAPI.
+                let set_prio: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                    std::mem::transmute(pp);
+                let _ = set_prio(handle, 2);
+            }
+        }
         return ProAudioMmcssGuard {
             handle,
             revert_fn: Some(rev),

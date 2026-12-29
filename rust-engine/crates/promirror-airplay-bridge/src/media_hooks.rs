@@ -14,7 +14,7 @@ use windows::core::PCSTR;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 
 use crate::iat_hook::{
@@ -207,22 +207,26 @@ struct ShimAudio {
     thread_boosted: bool,
 }
 
-/// Elevates the current `libairplay.dll` recv/decrypt thread priority and registers with
-/// Windows MMCSS (`Games` / `Pro Audio`) so Wi-Fi video/audio bursts are never preempted.
+/// Elevates the current `libairplay.dll` / `libshairplay-1.dll` recv/decrypt/audio thread
+/// priority and registers with Windows MMCSS (`Games` / `Pro Audio` + Critical priority) so
+/// Wi-Fi video & audio bursts are never preempted.
 unsafe fn boost_media_thread(high: bool) {
-    let prio = if high {
-        THREAD_PRIORITY_HIGHEST
-    } else {
-        THREAD_PRIORITY_ABOVE_NORMAL
-    };
-    let _ = SetThreadPriority(GetCurrentThread(), prio);
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     if let Ok(avrt) = LoadLibraryA(PCSTR(b"avrt.dll\0".as_ptr())) {
         if let Some(p) = GetProcAddress(avrt, PCSTR(b"AvSetMmThreadCharacteristicsA\0".as_ptr())) {
             let f: unsafe extern "system" fn(*const u8, *mut u32) -> *mut c_void =
                 std::mem::transmute(p);
             let mut task_idx = 0u32;
             let task = if high { b"Games\0".as_ptr() } else { b"Pro Audio\0".as_ptr() };
-            let _ = f(task, &mut task_idx);
+            let handle = f(task, &mut task_idx);
+            if !handle.is_null() {
+                if let Some(pp) = GetProcAddress(avrt, PCSTR(b"AvSetMmThreadPriority\0".as_ptr())) {
+                    // AVRT_PRIORITY_CRITICAL = 2 for Pro Audio, AVRT_PRIORITY_HIGH = 1 for Games.
+                    let set_prio: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+                        std::mem::transmute(pp);
+                    let _ = set_prio(handle, if high { 1 } else { 2 });
+                }
+            }
         }
     }
 }

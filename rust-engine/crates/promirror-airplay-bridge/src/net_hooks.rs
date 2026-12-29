@@ -51,6 +51,9 @@ const AIRPLAY_SO_RCVBUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB for jitter-free 2
 const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
 /// `_WSAIOW(IOC_VENDOR, 4)` — fast TCP keepalive to detect dropped Wi-Fi sessions in ~8s.
 const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+/// `_WSAIOW(IOC_VENDOR, 12)` — prevents ICMP port-unreachable from causing WSAECONNRESET on UDP sockets.
+const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+const RAOP_UDP_SO_RCVBUF_BYTES: i32 = 1024 * 1024; // 1 MiB kernel UDP buffer for burst-proof AirPlay audio
 
 #[repr(C)]
 struct TcpKeepalive {
@@ -669,8 +672,9 @@ unsafe extern "system" fn hooked_recv(
 }
 
 /// Elevates `libshairplay-1.dll`'s UDP RTP receiver thread (`raop_rtp_thread_udp`) to
-/// `THREAD_PRIORITY_HIGHEST` + MMCSS `"Pro Audio"` so incoming Wi-Fi audio & resend packets are
-/// never starved by `raop_rtp_thread_audio` or video threads.
+/// `THREAD_PRIORITY_HIGHEST` + MMCSS `"Pro Audio"` (Critical) and tunes the UDP socket's
+/// `SO_RCVBUF` to 1 MiB + disables `SIO_UDP_CONNRESET` so Wi-Fi audio & resend packets are
+/// never dropped by the OS or starved by `raop_rtp_thread_audio` / video threads.
 unsafe extern "system" fn hooked_recvfrom(
     s: SOCKET,
     buf: *mut u8,
@@ -681,9 +685,29 @@ unsafe extern "system" fn hooked_recvfrom(
 ) -> c_int {
     thread_local! {
         static UDP_AUDIO_THREAD_BOOSTED: Cell<bool> = const { Cell::new(false) };
+        static LAST_TUNED_UDP_SOCK: Cell<usize> = const { Cell::new(0) };
     }
     if !UDP_AUDIO_THREAD_BOOSTED.with(|b| b.replace(true)) {
-        crate::media_hooks::boost_media_thread_pub(true);
+        crate::media_hooks::boost_media_thread_pub(false);
+    }
+    if LAST_TUNED_UDP_SOCK.with(|last| last.replace(s.0)) != s.0 {
+        let saved = WSAGetLastError();
+        let rcv_buf = RAOP_UDP_SO_RCVBUF_BYTES.to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
+        let mut disable_reset = 0u32;
+        let mut returned = 0u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_UDP_CONNRESET,
+            &mut disable_reset as *mut u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        WSASetLastError(saved.0);
     }
     let orig = match ORIG_RECVFROM.get() {
         Some(f) => *f,
