@@ -32,12 +32,21 @@ pub struct MirrorPacketHeader {
     pub ntp_timestamp: u64,
     pub width_source: f32,
     pub height_source: f32,
+    pub width_display: f32,
+    pub height_display: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirrorPacket {
     pub header: MirrorPacketHeader,
     pub payload: Vec<u8>,
+}
+
+/// Zero-copy borrowed packet slice from [`MirrorStreamDemuxer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MirrorPacketRef<'a> {
+    pub header: MirrorPacketHeader,
+    pub payload: &'a [u8],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +67,11 @@ impl MirrorPacketHeader {
         let ntp_timestamp = u64::from_le_bytes([
             hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
         ]);
-        // AirPlay Mirroring carries source width/height floats at offsets 16..24 (and display at 40..48)
+        // AirPlay Mirroring carries source width/height floats at offsets 16..24 and display at 40..48
         let width_source = f32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
         let height_source = f32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        let width_display = f32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
+        let height_display = f32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]);
 
         Ok(Self {
             payload_size,
@@ -69,41 +80,72 @@ impl MirrorPacketHeader {
             ntp_timestamp,
             width_source,
             height_source,
+            width_display,
+            height_display,
         })
     }
 }
 
-/// Incremental TCP stream demuxer for 128-byte AirPlay Mirroring packets.
+/// Incremental zero-copy cursor TCP stream demuxer for 128-byte AirPlay Mirroring packets.
 #[derive(Default)]
 pub struct MirrorStreamDemuxer {
     buf: Vec<u8>,
+    read_pos: usize,
 }
 
 impl MirrorStreamDemuxer {
     pub fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(256 * 1024),
+            buf: Vec::with_capacity(512 * 1024),
+            read_pos: 0,
         }
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) {
+        if self.read_pos > 0 && self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos > 256 * 1024 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
-    pub fn next_packet(&mut self) -> Result<Option<MirrorPacket>, FramingError> {
-        if self.buf.len() < MIRROR_HEADER_SIZE {
+    /// Zero-copy borrow of the next complete packet payload (allows in-place AES decryption).
+    pub fn next_packet_mut(&mut self) -> Result<Option<(MirrorPacketHeader, &mut [u8])>, FramingError> {
+        let avail = self.buf.len() - self.read_pos;
+        if avail < MIRROR_HEADER_SIZE {
             return Ok(None);
         }
+        let start = self.read_pos;
         let mut hdr_arr = [0u8; MIRROR_HEADER_SIZE];
-        hdr_arr.copy_from_slice(&self.buf[..MIRROR_HEADER_SIZE]);
+        hdr_arr.copy_from_slice(&self.buf[start..start + MIRROR_HEADER_SIZE]);
         let header = MirrorPacketHeader::parse(&hdr_arr)?;
         let total = MIRROR_HEADER_SIZE + (header.payload_size as usize);
-        if self.buf.len() < total {
+        if avail < total {
             return Ok(None);
         }
-        let payload = self.buf[MIRROR_HEADER_SIZE..total].to_vec();
-        self.buf.drain(..total);
-        Ok(Some(MirrorPacket { header, payload }))
+        self.read_pos = start + total;
+        Ok(Some((header, &mut self.buf[start + MIRROR_HEADER_SIZE..start + total])))
+    }
+
+    pub fn compact_if_empty(&mut self) {
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
+    }
+
+    pub fn next_packet(&mut self) -> Result<Option<MirrorPacket>, FramingError> {
+        let out = self
+            .next_packet_mut()?
+            .map(|(header, payload)| MirrorPacket {
+                header,
+                payload: payload.to_vec(),
+            });
+        self.compact_if_empty();
+        Ok(out)
     }
 }
 

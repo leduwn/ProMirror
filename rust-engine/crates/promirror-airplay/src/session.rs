@@ -1,8 +1,9 @@
-//! Pure-Rust 64-bit AirPlay Control + Mirroring Video + RAOP Audio Session Engine.
+//! Pure-Rust 64-bit AirPlay Control + Mirroring Video + RAOP Audio + NTP Timing Session Engine.
 //!
 //! Designed with strict RAII lifecycle: zero detached threads, bounded read timeouts,
-//! per-connection isolated cryptographic state, and structured event emission ready
-//! to plug directly into `promirror-app`'s D3D11VA `VideoDecodePool` & WASAPI engine.
+//! per-connection isolated cryptographic state, 3-stage iOS `SETUP` support (Phase 1 keys +
+//! event/timing ports, Phase 2 video stream 110, Phase 3 audio stream 96 with AES-128-CBC),
+//! and structured event emission ready to plug directly into `promirror-app`'s D3D11VA & WASAPI.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -12,18 +13,23 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::crypto::{
-    FairPlayError, FairPlayProvider, MirrorVideoCipher, ServerIdentity, SessionCrypto,
-    StrictCleanroomFairPlay,
+    FairPlayError, FairPlayProvider, MirrorVideoCipher, RaopAudioCipher, ServerIdentity,
+    SessionCrypto, StrictCleanroomFairPlay,
 };
-use crate::discovery::{build_airplay_txt_record, AirPlayTxtConfig, BonjourAdvertiser};
+use crate::discovery::{build_airplay_txt_record, AirPlayAdvertiser, AirPlayTxtConfig};
 use crate::mirror_framing::{
     avcc_config_to_annex_b, avcc_nalus_to_annex_b, MirrorPayloadType, MirrorStreamDemuxer,
 };
 use crate::plist_codec::{
-    build_server_info_bplist, build_setup_response_bplist, build_txt_airplay_bplist,
-    parse_setup_request, ServerInfoConfig,
+    build_server_info_bplist, build_setup_audio_response_bplist, build_setup_phase1_response_bplist,
+    build_setup_response_bplist, build_setup_video_response_bplist, build_txt_airplay_bplist,
+    info_request_wants_txt_only, parse_setup_request, parse_teardown_stream_types, DisplayProfile,
+    ServerInfoConfig,
 };
-use crate::rtp_audio::{parse_rtp_audio, AudioCodec};
+use crate::rtp_audio::{
+    build_ntp_timing_response, now_ntp_timestamp, parse_rtp_audio, parse_set_parameter_volume,
+    AudioCodec,
+};
 use crate::rtsp::{build_response, try_parse_request, ParseStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +90,10 @@ pub enum AirPlayEvent {
         codec: AudioCodec,
         payload: Vec<u8>,
     },
+    VolumeChanged {
+        session_id: u64,
+        volume_db: f32,
+    },
     ClientDisconnected {
         session_id: u64,
         reason: String,
@@ -98,9 +108,12 @@ pub struct AirPlayServerConfig {
     pub bind_ip: String,
     /// RTSP control port (`0` selects an OS-assigned ephemeral port).
     pub control_port: u16,
-    /// Register `_airplay._tcp` & `_raop._tcp` with Apple Bonjour (`dnssd.dll`).
+    /// Advertise `_airplay._tcp` & `_raop._tcp` (Bonjour `dnssd.dll` with Pure-Rust mDNS fallback).
     pub enable_bonjour: bool,
+    /// Prefer Pure-Rust multicast mDNS (`224.0.0.251:5353`) even if Bonjour is installed.
+    pub prefer_pure_rust_mdns: bool,
     pub identity: ServerIdentity,
+    pub display: DisplayProfile,
     pub expected_audio_codec: AudioCodec,
 }
 
@@ -112,7 +125,9 @@ impl AirPlayServerConfig {
             bind_ip: "0.0.0.0".to_string(),
             control_port: 46666,
             enable_bonjour: true,
+            prefer_pure_rust_mdns: false,
             identity: ServerIdentity::generate(),
+            display: DisplayProfile::qhd_2k_60(),
             expected_audio_codec: AudioCodec::Lpcm16Stereo,
         }
     }
@@ -123,7 +138,7 @@ pub struct AirPlayServer {
     local_addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
-    _bonjour: Option<BonjourAdvertiser>,
+    advertiser: Option<AirPlayAdvertiser>,
 }
 
 impl AirPlayServer {
@@ -145,16 +160,25 @@ impl AirPlayServer {
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
-        let bonjour = if config.enable_bonjour {
+        let advertiser = if config.enable_bonjour {
             let txt_cfg = AirPlayTxtConfig::new(
                 &config.service_name,
                 &config.mac_address,
                 config.identity.public_key_bytes(),
             );
-            match BonjourAdvertiser::register(&txt_cfg, local_addr.port(), local_addr.port(), 0) {
-                Ok(adv) => Some(adv),
+            match AirPlayAdvertiser::register_auto(
+                &txt_cfg,
+                local_addr.port(),
+                local_addr.port(),
+                0,
+                config.prefer_pure_rust_mdns,
+            ) {
+                Ok(adv) => {
+                    tracing::info!(backend = adv.backend_name(), port = local_addr.port(), "AirPlay mDNS advertised");
+                    Some(adv)
+                }
                 Err(e) => {
-                    tracing::warn!(?e, "Bonjour registration skipped; TCP listener remains active");
+                    tracing::warn!(?e, "mDNS registration skipped; TCP listener remains active");
                     None
                 }
             }
@@ -178,7 +202,7 @@ impl AirPlayServer {
                 local_addr,
                 stop_flag,
                 accept_thread: Some(accept_thread),
-                _bonjour: bonjour,
+                advertiser,
             },
             rx,
         ))
@@ -188,12 +212,16 @@ impl AirPlayServer {
         self.local_addr
     }
 
+    pub fn advertiser_backend(&self) -> Option<&'static str> {
+        self.advertiser.as_ref().map(AirPlayAdvertiser::backend_name)
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
-        self._bonjour = None;
+        self.advertiser = None;
     }
 }
 
@@ -214,7 +242,6 @@ fn accept_loop(
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
     while !stop_flag.load(Ordering::Acquire) {
-        // Reap finished client threads opportunistically
         workers.retain(|h| !h.is_finished());
 
         match listener.accept() {
@@ -248,21 +275,172 @@ fn accept_loop(
     }
 }
 
-struct ActiveMediaWorkers {
+struct SubWorker {
     stop: Arc<AtomicBool>,
-    video_thread: Option<JoinHandle<()>>,
-    audio_thread: Option<JoinHandle<()>>,
-    _timing_socket: Option<UdpSocket>,
+    handle: Option<JoinHandle<()>>,
 }
 
-impl ActiveMediaWorkers {
-    fn shutdown(mut self) {
+impl SubWorker {
+    fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.video_thread.take() {
+        if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.audio_thread.take() {
-            let _ = h.join();
+    }
+}
+
+impl Drop for SubWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Per-connection media & crypto state shared across multi-stage iOS `SETUP` requests.
+#[derive(Default)]
+struct SessionMediaState {
+    /// Decrypted 16-byte FairPlay session key (`ekey` unwrapped during `SETUP #1`).
+    session_aes_key: Option<[u8; 16]>,
+    /// 16-byte AES-CBC IV (`eiv` provided during `SETUP #1`).
+    session_eiv: Option<[u8; 16]>,
+
+    event_port: u16,
+    timing_port: u16,
+    video_port: u16,
+    audio_port: u16,
+    audio_control_port: u16,
+
+    event_worker: Option<SubWorker>,
+    timing_worker: Option<SubWorker>,
+    video_worker: Option<SubWorker>,
+    audio_worker: Option<SubWorker>,
+    _audio_control_sock: Option<UdpSocket>,
+}
+
+impl SessionMediaState {
+    fn ensure_event_and_timing(
+        &mut self,
+        session_id: u64,
+        bind_ip: &str,
+        server_stop: &Arc<AtomicBool>,
+    ) -> std::io::Result<(u16, u16)> {
+        if self.event_worker.is_none() {
+            let ev_listener = TcpListener::bind(format!("{bind_ip}:0"))?;
+            ev_listener.set_nonblocking(true)?;
+            self.event_port = ev_listener.local_addr()?.port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let s_bg = stop.clone();
+            let srv_stop = server_stop.clone();
+            let h = thread::Builder::new()
+                .name(format!("promirror-airplay-ev-{session_id}"))
+                .spawn(move || event_channel_worker(ev_listener, s_bg, srv_stop))
+                .ok();
+            self.event_worker = Some(SubWorker { stop, handle: h });
+        }
+
+        if self.timing_worker.is_none() {
+            let timing_sock = UdpSocket::bind(format!("{bind_ip}:0"))?;
+            timing_sock.set_read_timeout(Some(Duration::from_millis(80)))?;
+            self.timing_port = timing_sock.local_addr()?.port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let s_bg = stop.clone();
+            let srv_stop = server_stop.clone();
+            let h = thread::Builder::new()
+                .name(format!("promirror-airplay-ntp-{session_id}"))
+                .spawn(move || ntp_timing_worker(timing_sock, s_bg, srv_stop))
+                .ok();
+            self.timing_worker = Some(SubWorker { stop, handle: h });
+        }
+
+        Ok((self.event_port, self.timing_port))
+    }
+
+    fn start_video_stream(
+        &mut self,
+        session_id: u64,
+        bind_ip: &str,
+        cipher: Option<MirrorVideoCipher>,
+        tx: &mpsc::Sender<AirPlayEvent>,
+        server_stop: &Arc<AtomicBool>,
+    ) -> std::io::Result<u16> {
+        self.stop_video_stream();
+        let vid_listener = TcpListener::bind(format!("{bind_ip}:0"))?;
+        vid_listener.set_nonblocking(true)?;
+        let port = vid_listener.local_addr()?.port();
+        self.video_port = port;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s_bg = stop.clone();
+        let srv_stop = server_stop.clone();
+        let v_tx = tx.clone();
+        let h = thread::Builder::new()
+            .name(format!("promirror-airplay-vid-{session_id}"))
+            .spawn(move || mirror_video_worker(session_id, vid_listener, cipher, v_tx, s_bg, srv_stop))
+            .ok();
+        self.video_worker = Some(SubWorker { stop, handle: h });
+        Ok(port)
+    }
+
+    fn stop_video_stream(&mut self) {
+        if let Some(mut w) = self.video_worker.take() {
+            w.shutdown();
+        }
+        self.video_port = 0;
+    }
+
+    fn start_audio_stream(
+        &mut self,
+        session_id: u64,
+        bind_ip: &str,
+        codec: AudioCodec,
+        cipher: Option<RaopAudioCipher>,
+        tx: &mpsc::Sender<AirPlayEvent>,
+        server_stop: &Arc<AtomicBool>,
+    ) -> std::io::Result<(u16, u16)> {
+        self.stop_audio_stream();
+        let aud_sock = UdpSocket::bind(format!("{bind_ip}:0"))?;
+        aud_sock.set_read_timeout(Some(Duration::from_millis(80)))?;
+        let data_port = aud_sock.local_addr()?.port();
+
+        let ctrl_sock = UdpSocket::bind(format!("{bind_ip}:0")).ok();
+        let ctrl_port = ctrl_sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or_else(|| data_port.saturating_add(1));
+
+        self.audio_port = data_port;
+        self.audio_control_port = ctrl_port;
+        self._audio_control_sock = ctrl_sock;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s_bg = stop.clone();
+        let srv_stop = server_stop.clone();
+        let a_tx = tx.clone();
+        let h = thread::Builder::new()
+            .name(format!("promirror-airplay-aud-{session_id}"))
+            .spawn(move || raop_audio_worker(session_id, aud_sock, codec, cipher, a_tx, s_bg, srv_stop))
+            .ok();
+        self.audio_worker = Some(SubWorker { stop, handle: h });
+        Ok((data_port, ctrl_port))
+    }
+
+    fn stop_audio_stream(&mut self) {
+        if let Some(mut w) = self.audio_worker.take() {
+            w.shutdown();
+        }
+        self._audio_control_sock = None;
+        self.audio_port = 0;
+        self.audio_control_port = 0;
+    }
+
+    fn shutdown_all(&mut self) {
+        self.stop_video_stream();
+        self.stop_audio_stream();
+        if let Some(mut w) = self.event_worker.take() {
+            w.shutdown();
+        }
+        if let Some(mut w) = self.timing_worker.take() {
+            w.shutdown();
         }
     }
 }
@@ -288,8 +466,8 @@ fn handle_client_session(
     let mut crypto = SessionCrypto::new(config.identity.clone());
     let mut rx_buf: Vec<u8> = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    let mut media: Option<ActiveMediaWorkers> = None;
-    let mut _state = SessionState::SignalingConnected;
+    let mut media = SessionMediaState::default();
+    let mut state = SessionState::SignalingConnected;
     let mut disconnect_reason = "client closed connection".to_string();
 
     'session: while !server_stop.load(Ordering::Acquire) {
@@ -338,7 +516,7 @@ fn handle_client_session(
                         &tx,
                         &server_stop,
                         &mut media,
-                        &mut _state,
+                        &mut state,
                     );
 
                     if let Err(e) = stream.write_all(&resp) {
@@ -356,9 +534,7 @@ fn handle_client_session(
         }
     }
 
-    if let Some(m) = media.take() {
-        m.shutdown();
-    }
+    media.shutdown_all();
     let _ = tx.send(AirPlayEvent::ClientDisconnected {
         session_id,
         reason: disconnect_reason,
@@ -378,7 +554,7 @@ fn dispatch_request(
     fairplay: &Arc<Mutex<dyn FairPlayProvider>>,
     tx: &mpsc::Sender<AirPlayEvent>,
     server_stop: &Arc<AtomicBool>,
-    media: &mut Option<ActiveMediaWorkers>,
+    media: &mut SessionMediaState,
     state: &mut SessionState,
 ) -> (Vec<u8>, bool) {
     match (method, uri) {
@@ -399,7 +575,7 @@ fn dispatch_request(
         ),
 
         ("GET", u) if u.starts_with("/info") => {
-            let wants_txt_only = u.contains("txtAirPlay");
+            let wants_txt_only = info_request_wants_txt_only(u, body);
             let bplist = if wants_txt_only {
                 let txt_cfg = AirPlayTxtConfig::new(
                     &config.service_name,
@@ -409,11 +585,12 @@ fn dispatch_request(
                 let txt_bytes = build_airplay_txt_record(&txt_cfg);
                 build_txt_airplay_bplist(&txt_bytes).unwrap_or_default()
             } else {
-                let info_cfg = ServerInfoConfig::new(
+                let mut info_cfg = ServerInfoConfig::new(
                     &config.mac_address,
                     &config.service_name,
                     config.identity.public_key_bytes(),
                 );
+                info_cfg.display = config.display;
                 build_server_info_bplist(&info_cfg).unwrap_or_default()
             };
             (
@@ -521,15 +698,14 @@ fn dispatch_request(
                 });
             }
 
-            // Optional AES-128-CTR decryption key derivation when client provides ekey + streamConnectionID
-            let video_cipher = match (
-                parsed.ekey.as_deref(),
-                parsed.stream_connection_id,
-                crypto.shared_secret(),
-            ) {
-                (Some(ekey), Some(conn_id), Some(ecdh_secret)) if ekey.len() == 72 => {
+            // Persist session ekey/eiv across multi-stage SETUP calls
+            if let Some(eiv) = parsed.eiv {
+                media.session_eiv = Some(eiv);
+            }
+            if let Some(ekey) = parsed.ekey.as_deref() {
+                if ekey.len() == 72 {
                     match fairplay.lock().ok().and_then(|mut fp| fp.decrypt_ekey(ekey).ok()) {
-                        Some(aes_key) => Some(MirrorVideoCipher::new(&aes_key, ecdh_secret, conn_id)),
+                        Some(aes_key) => media.session_aes_key = Some(aes_key),
                         None => {
                             return (
                                 build_response(proto, 501, "Not Implemented", cseq, None, &[], &[]),
@@ -538,80 +714,123 @@ fn dispatch_request(
                         }
                     }
                 }
-                _ => None,
-            };
-
-            // Tear down any previous media workers for this session before re-binding
-            if let Some(old) = media.take() {
-                old.shutdown();
             }
 
             let bind_ip = config.bind_ip.as_str();
-            let Ok(vid_listener) = TcpListener::bind(format!("{bind_ip}:0")) else {
+            let Ok((event_port, timing_port)) =
+                media.ensure_event_and_timing(session_id, bind_ip, server_stop)
+            else {
                 return (
                     build_response(proto, 500, "Internal Server Error", cseq, None, &[], &[]),
                     false,
                 );
             };
-            let _ = vid_listener.set_nonblocking(true);
-            let video_port = vid_listener.local_addr().map(|a| a.port()).unwrap_or(0);
 
-            let Ok(aud_sock) = UdpSocket::bind(format!("{bind_ip}:0")) else {
+            // Stage 1 SETUP (no `streams` yet): return `eventPort` + `timingPort`
+            if parsed.streams.is_empty() {
+                let resp_bplist =
+                    build_setup_phase1_response_bplist(event_port, timing_port).unwrap_or_default();
                 return (
-                    build_response(proto, 500, "Internal Server Error", cseq, None, &[], &[]),
+                    build_response(
+                        proto,
+                        200,
+                        "OK",
+                        cseq,
+                        Some("application/x-apple-binary-plist"),
+                        &[],
+                        &resp_bplist,
+                    ),
                     false,
                 );
-            };
-            let _ = aud_sock.set_read_timeout(Some(Duration::from_millis(80)));
-            let audio_port = aud_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+            }
 
-            let timing_sock = UdpSocket::bind(format!("{bind_ip}:0")).ok();
-            let timing_port = timing_sock
-                .as_ref()
-                .and_then(|s| s.local_addr().ok())
-                .map(|a| a.port())
-                .unwrap_or(0);
+            let want_video = parsed.streams.iter().find(|s| s.stream_type == 110);
+            let want_audio = parsed.streams.iter().find(|s| s.stream_type == 96);
 
-            let media_stop = Arc::new(AtomicBool::new(false));
-            let v_stop = media_stop.clone();
-            let v_srv_stop = server_stop.clone();
-            let v_tx = tx.clone();
-            let video_thread = thread::Builder::new()
-                .name(format!("promirror-airplay-vid-{session_id}"))
-                .spawn(move || {
-                    mirror_video_worker(session_id, vid_listener, video_cipher, v_tx, v_stop, v_srv_stop);
-                })
-                .ok();
+            let mut started_video_port = None;
+            let mut started_audio_ports = None;
 
-            let a_stop = media_stop.clone();
-            let a_srv_stop = server_stop.clone();
-            let a_tx = tx.clone();
-            let codec = config.expected_audio_codec;
-            let audio_thread = thread::Builder::new()
-                .name(format!("promirror-airplay-aud-{session_id}"))
-                .spawn(move || {
-                    raop_audio_worker(session_id, aud_sock, codec, a_tx, a_stop, a_srv_stop);
-                })
-                .ok();
+            if let Some(vs) = want_video {
+                let video_cipher = match (
+                    media.session_aes_key.as_ref(),
+                    vs.stream_connection_id.or(parsed.stream_connection_id),
+                    crypto.shared_secret(),
+                ) {
+                    (Some(aes_key), Some(conn_id), Some(ecdh_secret)) => {
+                        Some(MirrorVideoCipher::new(aes_key, ecdh_secret, conn_id))
+                    }
+                    _ => None,
+                };
+                match media.start_video_stream(session_id, bind_ip, video_cipher, tx, server_stop) {
+                    Ok(p) => started_video_port = Some(p),
+                    Err(_) => {
+                        return (
+                            build_response(proto, 500, "Internal Server Error", cseq, None, &[], &[]),
+                            false,
+                        );
+                    }
+                }
+            }
 
-            *media = Some(ActiveMediaWorkers {
-                stop: media_stop,
-                video_thread,
-                audio_thread,
-                _timing_socket: timing_sock,
-            });
+            if let Some(aud) = want_audio {
+                let codec = aud
+                    .compression_type
+                    .map(AudioCodec::from_setup_ct)
+                    .filter(|c| *c != AudioCodec::Unknown)
+                    .unwrap_or(config.expected_audio_codec);
+                let audio_cipher = match (
+                    media.session_aes_key.as_ref(),
+                    crypto.shared_secret(),
+                    media.session_eiv,
+                ) {
+                    (Some(aes_key), Some(ecdh_secret), Some(eiv)) => {
+                        Some(RaopAudioCipher::new(aes_key, ecdh_secret, eiv))
+                    }
+                    _ => None,
+                };
+                match media.start_audio_stream(
+                    session_id,
+                    bind_ip,
+                    codec,
+                    audio_cipher,
+                    tx,
+                    server_stop,
+                ) {
+                    Ok(ports) => started_audio_ports = Some(ports),
+                    Err(_) => {
+                        return (
+                            build_response(proto, 500, "Internal Server Error", cseq, None, &[], &[]),
+                            false,
+                        );
+                    }
+                }
+            }
+
             *state = SessionState::SetupComplete;
-
             let _ = tx.send(AirPlayEvent::StreamSetup {
                 session_id,
-                video_port,
-                audio_port,
-                timing_port,
+                video_port: media.video_port,
+                audio_port: media.audio_port,
+                timing_port: media.timing_port,
             });
 
-            let resp_bplist =
-                build_setup_response_bplist(video_port, Some(audio_port), timing_port, 0)
-                    .unwrap_or_default();
+            let resp_bplist = match (started_video_port, started_audio_ports) {
+                (Some(vp), Some((ap, _cp))) => {
+                    build_setup_response_bplist(vp, Some(ap), timing_port, event_port)
+                        .unwrap_or_default()
+                }
+                (Some(vp), None) => {
+                    build_setup_video_response_bplist(vp, event_port, timing_port)
+                        .unwrap_or_default()
+                }
+                (None, Some((ap, cp))) => {
+                    build_setup_audio_response_bplist(ap, cp).unwrap_or_default()
+                }
+                (None, None) => {
+                    build_setup_phase1_response_bplist(event_port, timing_port).unwrap_or_default()
+                }
+            };
+
             (
                 build_response(
                     proto,
@@ -628,19 +847,108 @@ fn dispatch_request(
 
         ("RECORD", _) => {
             *state = SessionState::Streaming;
+            (
+                build_response(
+                    proto,
+                    200,
+                    "OK",
+                    cseq,
+                    None,
+                    &[("Audio-Latency", "0")],
+                    &[],
+                ),
+                false,
+            )
+        }
+
+        ("SET_PARAMETER", _) => {
+            if let Some(vol) = parse_set_parameter_volume(body) {
+                let _ = tx.send(AirPlayEvent::VolumeChanged {
+                    session_id,
+                    volume_db: vol,
+                });
+            }
             (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
         }
 
-        ("POST", "/feedback") | ("GET_PARAMETER", _) | ("SET_PARAMETER", _) | ("FLUSH", _) => {
+        ("POST", "/feedback") | ("GET_PARAMETER", _) | ("FLUSH", _) => {
             (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
         }
 
         ("TEARDOWN", _) => {
-            *state = SessionState::Disconnected;
-            (build_response(proto, 200, "OK", cseq, None, &[], &[]), true)
+            let stream_types = parse_teardown_stream_types(body);
+            if stream_types.is_empty() {
+                media.shutdown_all();
+                *state = SessionState::Disconnected;
+                (build_response(proto, 200, "OK", cseq, None, &[], &[]), true)
+            } else {
+                for st in stream_types {
+                    if st == 110 {
+                        media.stop_video_stream();
+                    } else if st == 96 {
+                        media.stop_audio_stream();
+                    }
+                }
+                (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
+            }
         }
 
         _ => (build_response(proto, 200, "OK", cseq, None, &[], &[]), false),
+    }
+}
+
+/// Accepts & drains iOS AirPlay reverse `eventPort` TCP channel so keep-alives stay healthy.
+fn event_channel_worker(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    server_stop: Arc<AtomicBool>,
+) {
+    let mut sock = loop {
+        if stop.load(Ordering::Acquire) || server_stop.load(Ordering::Acquire) {
+            return;
+        }
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return,
+        }
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(ref e)
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Responds to 32-byte AirPlay UDP NTP Timing requests (`0x80 0xD2` -> `0x80 0xD3`).
+fn ntp_timing_worker(
+    sock: UdpSocket,
+    stop: Arc<AtomicBool>,
+    server_stop: Arc<AtomicBool>,
+) {
+    let mut buf = [0u8; 128];
+    while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, peer)) if n >= 32 => {
+                let recv_ntp = now_ntp_timestamp();
+                let send_ntp = now_ntp_timestamp();
+                if let Some(resp) = build_ntp_timing_response(&buf[..n], recv_ntp, send_ntp) {
+                    let _ = sock.send_to(&resp, peer);
+                }
+            }
+            Ok(_) => {}
+            Err(ref e)
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
     }
 }
 
@@ -652,7 +960,6 @@ fn mirror_video_worker(
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
-    // Wait for iPhone to connect to the negotiated video dataPort
     let mut sock = loop {
         if stop.load(Ordering::Acquire) || server_stop.load(Ordering::Acquire) {
             return;
@@ -672,7 +979,7 @@ fn mirror_video_worker(
     let mut demux = MirrorStreamDemuxer::new();
     let mut nalu_len_size: usize = 4;
     let mut annex_b_scratch = Vec::with_capacity(256 * 1024);
-    let mut read_buf = [0u8; 64 * 1024];
+    let mut read_buf = vec![0u8; 256 * 1024];
 
     while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
         match sock.read(&mut read_buf) {
@@ -687,40 +994,43 @@ fn mirror_video_worker(
         }
 
         loop {
-            match demux.next_packet() {
+            match demux.next_packet_mut() {
                 Ok(None) => break,
                 Err(_) => return,
-                Ok(Some(mut pkt)) => match pkt.header.payload_type {
+                Ok(Some((header, payload))) => match header.payload_type {
                     MirrorPayloadType::CodecConfigAvcc => {
-                        if let Ok((annex_b, lsz)) = avcc_config_to_annex_b(&pkt.payload) {
+                        if let Ok((annex_b, lsz)) = avcc_config_to_annex_b(payload) {
                             nalu_len_size = lsz;
                             let _ = tx.send(AirPlayEvent::VideoConfig {
                                 session_id,
                                 annex_b_sps_pps: annex_b,
-                                width_source: pkt.header.width_source,
-                                height_source: pkt.header.height_source,
+                                width_source: header.width_source,
+                                height_source: header.height_source,
                             });
                         }
                     }
                     MirrorPayloadType::VideoAvcc => {
                         if let Some(c) = cipher.as_mut() {
-                            c.decrypt_in_place(&mut pkt.payload);
+                            c.decrypt_in_place(payload);
                         }
-                        if avcc_nalus_to_annex_b(&pkt.payload, nalu_len_size, &mut annex_b_scratch)
+                        if avcc_nalus_to_annex_b(payload, nalu_len_size, &mut annex_b_scratch)
                             .is_ok()
                             && !annex_b_scratch.is_empty()
                         {
                             let _ = tx.send(AirPlayEvent::VideoFrame {
                                 session_id,
                                 annex_b_nalus: annex_b_scratch.clone(),
-                                ntp_timestamp: pkt.header.ntp_timestamp,
+                                ntp_timestamp: header.ntp_timestamp,
                             });
                         }
                     }
-                    MirrorPayloadType::Heartbeat | MirrorPayloadType::StreamingReport | MirrorPayloadType::Unknown(_) => {}
+                    MirrorPayloadType::Heartbeat
+                    | MirrorPayloadType::StreamingReport
+                    | MirrorPayloadType::Unknown(_) => {}
                 },
             }
         }
+        demux.compact_if_empty();
     }
 }
 
@@ -728,6 +1038,7 @@ fn raop_audio_worker(
     session_id: u64,
     sock: UdpSocket,
     expected_codec: AudioCodec,
+    cipher: Option<RaopAudioCipher>,
     tx: mpsc::Sender<AirPlayEvent>,
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
@@ -737,21 +1048,22 @@ fn raop_audio_worker(
         match sock.recv(&mut buf) {
             Ok(n) if n >= 12 => {
                 if let Ok(parsed) = parse_rtp_audio(&buf[..n], expected_codec) {
+                    let mut payload = parsed.payload.to_vec();
+                    if let Some(c) = cipher.as_ref() {
+                        c.decrypt_packet_in_place(&mut payload);
+                    }
                     let _ = tx.send(AirPlayEvent::AudioPacket {
                         session_id,
                         sequence_number: parsed.header.sequence_number,
                         timestamp: parsed.header.timestamp,
                         codec: parsed.codec,
-                        payload: parsed.payload.to_vec(),
+                        payload,
                     });
                 }
             }
             Ok(_) => {}
             Err(ref e)
-                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-            {
-                continue;
-            }
+                if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
             Err(_) => break,
         }
     }

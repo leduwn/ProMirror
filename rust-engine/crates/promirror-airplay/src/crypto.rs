@@ -4,6 +4,7 @@
 //! - AirPlay Mirroring video stream cipher (`AirPlayStreamKey` / `AirPlayStreamIV` AES-128-CTR)
 //! - Clean `FairPlayProvider` boundary trait for `POST /fp-setup` and `ekey` decryption
 
+use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -238,6 +239,61 @@ impl MirrorVideoCipher {
 
     pub fn decrypt_in_place(&mut self, payload: &mut [u8]) {
         self.cipher.apply_keystream(payload);
+    }
+}
+
+/// Per-packet AES-128-CBC cipher for AirPlay RAOP audio packets (AAC-ELD / ALAC / LPCM).
+///
+/// Per Apple AirPlay RAOP specification (verified against `UxPlay` `raop_rtp.c`):
+/// - Key is `SHA-512(aes_key_16 || ecdh_shared_secret)[0..16]` (same `eaes_key` as video).
+/// - Each UDP RTP audio payload is decrypted independently starting from `eiv` (16 bytes).
+/// - Trailing remainder bytes (`payload.len() % 16`) are left unencrypted by iOS.
+#[derive(Clone)]
+pub struct RaopAudioCipher {
+    cipher: Aes128,
+    iv: [u8; 16],
+}
+
+impl RaopAudioCipher {
+    pub fn new(aes_key_16: &[u8; 16], ecdh_shared_secret: &[u8; 32], eiv: [u8; 16]) -> Self {
+        let mut h = Sha512::new();
+        h.update(aes_key_16);
+        h.update(ecdh_shared_secret);
+        let digest = h.finalize();
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&digest[..16]);
+        Self {
+            cipher: Aes128::new(GenericArray::from_slice(&key)),
+            iv: eiv,
+        }
+    }
+
+    /// Decrypt one RTP audio payload in place (AES-128-CBC, trailing `< 16` bytes untouched).
+    pub fn decrypt_packet_in_place(&self, payload: &mut [u8]) {
+        let mut prev = self.iv;
+        for chunk in payload.chunks_exact_mut(16) {
+            let mut ct_saved = [0u8; 16];
+            ct_saved.copy_from_slice(chunk);
+            let block = GenericArray::from_mut_slice(chunk);
+            self.cipher.decrypt_block(block);
+            for i in 0..16 {
+                chunk[i] ^= prev[i];
+            }
+            prev = ct_saved;
+        }
+    }
+
+    /// Encrypt one RTP audio payload in place (used for end-to-end loopback tests).
+    pub fn encrypt_packet_in_place(&self, payload: &mut [u8]) {
+        let mut prev = self.iv;
+        for chunk in payload.chunks_exact_mut(16) {
+            for i in 0..16 {
+                chunk[i] ^= prev[i];
+            }
+            let block = GenericArray::from_mut_slice(chunk);
+            self.cipher.encrypt_block(block);
+            prev.copy_from_slice(chunk);
+        }
     }
 }
 
