@@ -77,7 +77,7 @@ impl Default for AppConfig {
             saturation_value: 50,
             contrast_value: 50,
             warmth_value: 0,
-            sharpness_value: 12,
+            sharpness_value: 18,
             vcam_enabled: false,
             audio_muted: false,
             audio_volume: 1.0,
@@ -269,14 +269,14 @@ impl AppConfig {
                 self.contrast_value = 50;
                 self.saturation_value = 50;
                 self.warmth_value = 0;
-                self.sharpness_value = 12;
+                self.sharpness_value = 18;
             }
             ColorPreset::PubgMobile => {
                 self.light_value = 54;
                 self.contrast_value = 58;
                 self.saturation_value = 67;
                 self.warmth_value = -3;
-                self.sharpness_value = 22;
+                self.sharpness_value = 24;
             }
             ColorPreset::EyeCare => {
                 self.light_value = 47;

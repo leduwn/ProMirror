@@ -363,14 +363,23 @@ fn load_png_with_cutout(
         .to_rgba8();
     let w = img.width();
     let h = img.height();
-    let x0 = ((w as f32 * ratios.0).ceil() as u32).min(w);
-    let y0 = ((h as f32 * ratios.1).ceil() as u32).min(h);
-    let x1 = (w.saturating_sub((w as f32 * ratios.2).ceil() as u32)).min(w);
-    let y1 = (h.saturating_sub((h as f32 * ratios.3).ceil() as u32)).min(h);
-    for y in y0..y1 {
-        for x in x0..x1 {
+    let x0 = ((w as f32 * ratios.0).floor() as u32).min(w);
+    let y0 = ((h as f32 * ratios.1).floor() as u32).min(h);
+    let x1 = (w.saturating_sub((w as f32 * ratios.2).floor() as u32)).min(w);
+    let y1 = (h.saturating_sub((h as f32 * ratios.3).floor() as u32)).min(h);
+    // Clear the inner screen region to transparent, and strip any 1-3px dark `#333333` inner
+    // fringe on the iPad/Classic bezel PNG so linear sampling never bleeds a gray halo.
+    let bx0 = x0.saturating_sub(3);
+    let by0 = y0.saturating_sub(3);
+    let bx1 = (x1 + 3).min(w);
+    let by1 = (y1 + 3).min(h);
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
             let p = img.get_pixel_mut(x, y);
-            p[3] = 0;
+            if inside || (p[0] < 100 && p[1] < 100 && p[2] < 100) {
+                p[3] = 0;
+            }
         }
     }
     let size = [w as usize, h as usize];

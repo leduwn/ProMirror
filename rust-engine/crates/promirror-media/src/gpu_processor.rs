@@ -51,7 +51,7 @@ impl Default for ColorGrading {
             contrast: 1.0,
             saturation: 1.0,
             warmth: 0.0,
-            sharpness: 0.12,
+            sharpness: 0.18,
         }
     }
 }
@@ -314,8 +314,8 @@ impl GpuNv12Processor {
         let src_aspect = (eff_w / eff_h.max(1.0)).max(0.01);
         let dst_aspect = (dst_w as f32) / (dst_h as f32);
         let aspect_rel_diff = ((dst_aspect / src_aspect) - 1.0).abs();
-        let dst_scale = if aspect_rel_diff < 0.015 {
-            // Within 1.5% (1-3px window rounding tolerance): fill edge-to-edge with zero black hairlines.
+        let dst_scale = if aspect_rel_diff < 0.008 {
+            // Within 0.8% (1-2px even-pixel rounding tolerance): fill edge-to-edge with zero black hairlines.
             [1.0, 1.0]
         } else if dst_aspect > src_aspect {
             [src_aspect / dst_aspect, 1.0]
@@ -528,4 +528,29 @@ unsafe fn compile_shader(entry: &str, target: &str) -> Result<ID3DBlob> {
         return Err(e);
     }
     Ok(code.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hlsl_lanczos2_shader_compiles_cleanly() {
+        unsafe {
+            let vs = compile_shader("vs_main\0", "vs_5_0\0")
+                .expect("vs_main HLSL compilation failed");
+            let ps = compile_shader("ps_main\0", "ps_5_0\0")
+                .expect("ps_main HLSL compilation failed");
+            assert!(vs.GetBufferSize() > 0);
+            assert!(ps.GetBufferSize() > 0);
+        }
+    }
+
+    #[test]
+    fn gpu_nv12_processor_initializes_on_d3d11() {
+        let d3d = crate::d3d11_ctx::D3d11Context::new()
+            .expect("D3d11Context::new failed");
+        let _proc = GpuNv12Processor::new(d3d.device.clone(), d3d.context.clone())
+            .expect("GpuNv12Processor::new failed");
+    }
 }

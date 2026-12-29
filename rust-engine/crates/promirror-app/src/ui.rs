@@ -1228,11 +1228,15 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
     let landscape = state.is_landscape();
     let show_bezel = !state.fullscreen && !state.config.borderless_video;
 
+    let ipad_embedded_chrome = show_bezel && state.bezel == DeviceBezel::IPad;
+
     let (phone_rect, toolbar_anchor) = if state.fullscreen {
         (screen, Pos2::ZERO)
     } else if !landscape {
-        // Reserve dedicated transparent TOP_PILL_BAND_H ABOVE the phone bezel so the dark control pill
-        // NEVER overlaps the iPhone status bar (Wi-Fi / battery)!
+        // Reserve dedicated transparent TOP_PILL_BAND_H ABOVE iPhone bezels so the dark control pill
+        // NEVER overlaps the iPhone status bar. For iPad, controls live directly inside the white
+        // top bezel (exact original ApowerMirror `AppleMirrorForm.cs`), so top band is 0!
+        let top_band = if ipad_embedded_chrome { 0.0 } else { TOP_PILL_BAND_H };
         let tb_res = if state.simple_mode {
             0.0
         } else if state.toolbar_open {
@@ -1241,14 +1245,14 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
             TOOLBAR_PORTRAIT_CLOSED_W
         };
         let p = Rect::from_min_max(
-            Pos2::new(screen.left(), screen.top() + TOP_PILL_BAND_H),
+            Pos2::new(screen.left(), screen.top() + top_band),
             Pos2::new((screen.right() - tb_res).max(80.0), screen.bottom()),
         );
-        // Attach toolbar right against the outer visual edge of the phone bezel!
+        // Attach toolbar right against the outer visual edge of the phone/iPad bezel!
         let outer_inset_r = if show_bezel {
             match state.bezel {
                 DeviceBezel::IPhoneX => p.width() * (12.0 / 577.0),
-                DeviceBezel::IPad => p.width() * (34.0 / 1144.0),
+                DeviceBezel::IPad => 11.0,
                 DeviceBezel::Classic => 0.0,
             }
         } else {
@@ -1257,7 +1261,7 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
         let top_offset = if show_bezel {
             match state.bezel {
                 DeviceBezel::IPhoneX => p.height() * (68.0 / 1212.0),
-                DeviceBezel::IPad => p.height() * (56.0 / 1480.0),
+                DeviceBezel::IPad => 64.0,
                 DeviceBezel::Classic => 28.0,
             }
         } else {
@@ -1266,9 +1270,11 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
         (p, Pos2::new(p.right() - outer_inset_r, p.top() + top_offset))
     } else {
         let tb_res = if state.simple_mode {
-            TOP_PILL_BAND_H
+            if ipad_embedded_chrome { 0.0 } else { TOP_PILL_BAND_H }
         } else if state.toolbar_open {
             TOOLBAR_LANDSCAPE_OPEN_H
+        } else if ipad_embedded_chrome {
+            22.0
         } else {
             TOP_PILL_BAND_H
         };
@@ -1279,7 +1285,7 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
         let left_offset = if show_bezel {
             match state.bezel {
                 DeviceBezel::IPhoneX => p.width() * (68.0 / 1212.0),
-                DeviceBezel::IPad => p.width() * (56.0 / 1480.0),
+                DeviceBezel::IPad => 64.0,
                 DeviceBezel::Classic => 36.0,
             }
         } else {
@@ -1288,7 +1294,7 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
         let outer_inset_t = if show_bezel {
             match state.bezel {
                 DeviceBezel::IPhoneX => p.height() * (11.0 / 576.0),
-                DeviceBezel::IPad => p.height() * (34.0 / 1144.0),
+                DeviceBezel::IPad => 11.0,
                 DeviceBezel::Classic => 0.0,
             }
         } else {
@@ -1467,18 +1473,30 @@ fn render_mirroring_form(
             }
 
             // ALL 3 bezels now have transparent inner cutouts -> draw bezel cleanly OVER video/settings!
+            let ipad_embedded_chrome = show_bezel && state.bezel == DeviceBezel::IPad;
             if let Some(btex) = bezel_tex_opt {
-                ui.painter().image(btex, phone_rect, uv, Color32::WHITE);
+                if state.bezel == DeviceBezel::IPad {
+                    draw_ipad_nine_slice_bezel(ui.painter(), btex, phone_rect, landscape);
+                } else {
+                    ui.painter().image(btex, phone_rect, uv, Color32::WHITE);
+                }
             }
 
-            // 3. FLOATING DARK TOP PILL (Always visible above phone bezel)
+            // Authentic ApowerMirror iPad chrome embedded directly inside the white iPad frame:
+            // camera dot, Home button ring, device title (portrait), and integrated dark-on-white
+            // window controls (no awkward floating black pill above the white iPad frame!).
+            if ipad_embedded_chrome {
+                render_ipad_frame_chrome(ui, phone_rect, landscape, state, assets, actions);
+            }
+
+            // 3. FLOATING DARK TOP PILL (iPhone / Borderless / Fullscreen hover)
             let show_pill = if state.fullscreen {
                 ctx.pointer_hover_pos()
                     .map(|p| p.y < 52.0)
                     .unwrap_or(false)
                     || state.paused
             } else {
-                true
+                !ipad_embedded_chrome
             };
 
             if show_pill {
@@ -1622,6 +1640,242 @@ fn render_top_pill_buttons(
     let r4 = Rect::from_center_size(Pos2::new(x0 + step * 4.0, cy), Vec2::splat(24.0));
     if img_btn_at(ui, r4, &assets.pill_close, Vec2::splat(12.0), "Đóng / Ngắt kết nối", false) {
         actions.close_or_disconnect = true;
+    }
+}
+
+/// 9-slice renderer for `bezel_ipad_portrait.png` / `bezel_ipad_landscape.png`.
+/// Keeps the rounded iPad corners, outer shadow, and sleek fixed border thickness completely
+/// distortion-free across ALL iPad screen ratios (4:3, 11"/Air 1.43:1, Mini 6/7 1.52:1).
+fn draw_ipad_nine_slice_bezel(
+    painter: &egui::Painter,
+    tex: TextureId,
+    rect: Rect,
+    landscape: bool,
+) {
+    let (ul, ut, ur, ub) = bezel_inner_ratios(DeviceBezel::IPad, landscape);
+    let (pl, pt, pr, pb) = ipad_bezel_padding_clamped(rect, landscape);
+
+    let xs = [rect.left(), rect.left() + pl, rect.right() - pr, rect.right()];
+    let ys = [rect.top(), rect.top() + pt, rect.bottom() - pb, rect.bottom()];
+    let us = [0.0, ul, 1.0 - ur, 1.0];
+    let vs = [0.0, ut, 1.0 - ub, 1.0];
+
+    for row in 0..3 {
+        for col in 0..3 {
+            // Skip center screen cutout so dedicated Output window underneath shines at 100% alpha!
+            if row == 1 && col == 1 {
+                continue;
+            }
+            let dst = Rect::from_min_max(Pos2::new(xs[col], ys[row]), Pos2::new(xs[col + 1], ys[row + 1]));
+            let uv = Rect::from_min_max(Pos2::new(us[col], vs[row]), Pos2::new(us[col + 1], vs[row + 1]));
+            if dst.width() > 0.5 && dst.height() > 0.5 {
+                painter.image(tex, dst, uv, Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// Renders authentic ApowerMirror iPad frame chrome directly inside the white iPad bezel:
+/// - Front camera dot (`iPadFrameMicrophone`)
+/// - Home button ring (`HomeButtonRect`)
+/// - App icon + device title on top-left (portrait)
+/// - Crisp dark-on-white `[Pause][Pin][Rotate][Min][Close]` buttons integrated in the bezel.
+fn render_ipad_frame_chrome(
+    ui: &mut Ui,
+    phone_rect: Rect,
+    landscape: bool,
+    state: &mut AppState,
+    assets: &UiAssets,
+    actions: &mut UiActions,
+) {
+    let (pl, pt, pr, pb) = ipad_bezel_padding_clamped(phone_rect, landscape);
+    let p = ui.painter();
+    let shadow_inset = 10.0;
+
+    if !landscape {
+        // 1. Front camera dot centered in top white bezel
+        let cam_center = Pos2::new(
+            phone_rect.center().x,
+            phone_rect.top() + shadow_inset + (pt - shadow_inset) * 0.5,
+        );
+        p.circle_filled(cam_center, 4.5, Color32::from_rgb(44, 48, 56));
+        p.circle_stroke(cam_center, 4.5, Stroke::new(1.0_f32, Color32::from_rgb(175, 180, 188)));
+        p.circle_filled(cam_center + Vec2::new(-1.0, -1.0), 1.3, Color32::from_rgb(120, 138, 170));
+
+        // 2. Authentic iPad Home button ring centered in bottom white bezel
+        let home_center = Pos2::new(
+            phone_rect.center().x,
+            phone_rect.bottom() - shadow_inset - (pb - shadow_inset) * 0.5,
+        );
+        p.circle_filled(home_center, 13.0, Color32::from_rgb(249, 250, 252));
+        p.circle_stroke(home_center, 13.0, Stroke::new(1.5_f32, Color32::from_rgb(192, 198, 206)));
+        p.circle_stroke(home_center, 11.2, Stroke::new(0.8_f32, Color32::from_rgb(225, 229, 234)));
+
+        // 3. App icon + Device Name in top-left of white bezel (matching `AppleMirrorForm.cs`)
+        let bar_cy = phone_rect.top() + shadow_inset + (pt - shadow_inset) * 0.5;
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(phone_rect.left() + pl + 8.0, bar_cy),
+            Vec2::splat(18.0),
+        );
+        p.image(
+            assets.logo.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let title_str = if state.device_name.is_empty() {
+            "iPad".to_string()
+        } else {
+            state.device_name.clone()
+        };
+        let title_x = icon_rect.right() + 7.0;
+        let max_title_w = (cam_center.x - title_x - 16.0).max(40.0);
+        let galley = p.layout(
+            title_str,
+            FontId::proportional(12.5),
+            TEXT_PRIMARY,
+            max_title_w,
+        );
+        p.galley(
+            Pos2::new(title_x, bar_cy - galley.size().y * 0.5),
+            galley,
+            TEXT_PRIMARY,
+        );
+
+        // 4. Integrated crisp dark-on-white controls in top-right of white bezel
+        let step = 26.0;
+        let right_x = phone_rect.right() - pr - 8.0;
+        let centers = [
+            Pos2::new(right_x - step * 4.0, bar_cy), // Pause
+            Pos2::new(right_x - step * 3.0, bar_cy), // Pin
+            Pos2::new(right_x - step * 2.0, bar_cy), // Rotate
+            Pos2::new(right_x - step * 1.0, bar_cy), // Min
+            Pos2::new(right_x, bar_cy),              // Close
+        ];
+        render_ipad_bezel_buttons(ui, centers, state, actions);
+    } else {
+        // Landscape iPad: rotated 90° CCW matching original `AppleMirrorForm.cs`:
+        // - Left white bezel: top vertical controls + centered camera dot
+        // - Right white bezel: centered Home button ring
+        let left_cx = phone_rect.left() + shadow_inset + (pl - shadow_inset) * 0.5;
+        let right_cx = phone_rect.right() - shadow_inset - (pr - shadow_inset) * 0.5;
+
+        // 1. Camera dot centered vertically on left white bezel
+        let cam_center = Pos2::new(left_cx, phone_rect.center().y);
+        p.circle_filled(cam_center, 4.5, Color32::from_rgb(44, 48, 56));
+        p.circle_stroke(cam_center, 4.5, Stroke::new(1.0_f32, Color32::from_rgb(175, 180, 188)));
+        p.circle_filled(cam_center + Vec2::new(-1.0, -1.0), 1.3, Color32::from_rgb(120, 138, 170));
+
+        // 2. Authentic iPad Home button ring centered vertically on right white bezel
+        let home_center = Pos2::new(right_cx, phone_rect.center().y);
+        p.circle_filled(home_center, 13.0, Color32::from_rgb(249, 250, 252));
+        p.circle_stroke(home_center, 13.0, Stroke::new(1.5_f32, Color32::from_rgb(192, 198, 206)));
+        p.circle_stroke(home_center, 11.2, Stroke::new(0.8_f32, Color32::from_rgb(225, 229, 234)));
+
+        // 3. Vertical controls stacked on upper-left white bezel (`AppleMirrorForm.cs`: Close, Min, Rotate, Pin, Pause)
+        let step = 26.0;
+        let top_y = phone_rect.top() + pt + 12.0;
+        let centers = [
+            Pos2::new(left_cx, top_y + step * 4.0), // Pause
+            Pos2::new(left_cx, top_y + step * 3.0), // Pin
+            Pos2::new(left_cx, top_y + step * 2.0), // Rotate
+            Pos2::new(left_cx, top_y + step * 1.0), // Min
+            Pos2::new(left_cx, top_y),              // Close
+        ];
+        render_ipad_bezel_buttons(ui, centers, state, actions);
+    }
+}
+
+fn render_ipad_bezel_buttons(
+    ui: &mut Ui,
+    centers: [Pos2; 5],
+    state: &mut AppState,
+    actions: &mut UiActions,
+) {
+    let specs: [(&str, &str, bool); 5] = [
+        ("ipad_pause", if state.paused { "Tiếp tục" } else { "Tạm dừng" }, state.paused),
+        ("ipad_pin", "Ghim luôn nổi trên cùng", state.config.topmost),
+        ("ipad_rot", "Xoay màn hình 90° (Ctrl+R)", false),
+        ("ipad_min", "Thu nhỏ", false),
+        ("ipad_close", "Đóng / Ngắt kết nối", false),
+    ];
+
+    for (idx, ((id, tip, active), c)) in specs.into_iter().zip(centers).enumerate() {
+        let r = Rect::from_center_size(c, Vec2::splat(22.0));
+        let resp = ui.interact(r, egui::Id::new(id), Sense::click());
+        let hovered = resp.hovered();
+        if hovered || active {
+            let bg = if idx == 4 && hovered {
+                Color32::from_rgb(239, 68, 68)
+            } else if active {
+                Color32::from_rgb(224, 240, 255)
+            } else {
+                Color32::from_rgb(235, 238, 244)
+            };
+            ui.painter().rect_filled(r, Rounding::same(6.0), bg);
+        }
+        let fg = if idx == 4 && hovered {
+            Color32::WHITE
+        } else if active || hovered {
+            BLUE_ACCENT
+        } else {
+            Color32::from_rgb(88, 94, 104)
+        };
+        let p = ui.painter();
+        match idx {
+            0 => {
+                // Pause / Play
+                if state.paused {
+                    let pts = vec![
+                        c + Vec2::new(-3.0, -4.5),
+                        c + Vec2::new(4.5, 0.0),
+                        c + Vec2::new(-3.0, 4.5),
+                    ];
+                    p.add(egui::Shape::convex_polygon(pts, fg, Stroke::NONE));
+                } else {
+                    p.rect_filled(Rect::from_center_size(c + Vec2::new(-2.4, 0.0), Vec2::new(2.2, 9.0)), Rounding::same(0.8), fg);
+                    p.rect_filled(Rect::from_center_size(c + Vec2::new(2.4, 0.0), Vec2::new(2.2, 9.0)), Rounding::same(0.8), fg);
+                }
+            }
+            1 => {
+                // Pin dot/thumbtack
+                p.circle_stroke(c + Vec2::new(0.0, -1.5), 3.4, Stroke::new(1.5_f32, fg));
+                p.line_segment([c + Vec2::new(0.0, 2.0), c + Vec2::new(0.0, 5.5)], Stroke::new(1.5_f32, fg));
+            }
+            2 => {
+                // Rotate CCW arc
+                let mut pts = Vec::with_capacity(14);
+                for k in 0..=12 {
+                    let a = -0.3 + (k as f32 / 12.0) * 4.7;
+                    pts.push(c + Vec2::new(a.cos() * 4.8, a.sin() * 4.8));
+                }
+                p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, fg)));
+                p.line_segment([c + Vec2::new(4.6, -1.4), c + Vec2::new(2.0, -3.5)], Stroke::new(1.4_f32, fg));
+                p.line_segment([c + Vec2::new(4.6, -1.4), c + Vec2::new(6.2, -3.9)], Stroke::new(1.4_f32, fg));
+            }
+            3 => {
+                // Minimize bar
+                p.line_segment([c + Vec2::new(-4.5, 0.5), c + Vec2::new(4.5, 0.5)], Stroke::new(1.6_f32, fg));
+            }
+            _ => {
+                // Close X
+                p.line_segment([c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)], Stroke::new(1.6_f32, fg));
+                p.line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], Stroke::new(1.6_f32, fg));
+            }
+        }
+        if resp.on_hover_text(tip).clicked() {
+            match idx {
+                0 => state.paused = !state.paused,
+                1 => {
+                    state.config.topmost = !state.config.topmost;
+                    actions.topmost_changed = Some(state.config.topmost);
+                    actions.config_changed = true;
+                }
+                2 => actions.rotate_cw = true,
+                3 => actions.minimize = true,
+                _ => actions.close_or_disconnect = true,
+            }
+        }
     }
 }
 
@@ -2770,24 +3024,51 @@ fn draw_chevron(
 /// - `bezel_iphonex_portrait.png` (577×1212): cutout `(42, 66, 539, 1145)` -> `pad = (42, 66, 37, 66)`
 /// - `bezel_iphonex_landscape.png` (1212×576): cutout `(66, 37, 1145, 534)` -> `pad = (66, 37, 66, 41)`
 /// - `bezel_classic_portrait.png` (783×1581): `pad = (34, 196, 40, 210)`
-/// - `bezel_ipad_portrait.png` (1144×1480): measured screen `(115, 120, 1027, 1336)` -> `pad = (115, 120, 116, 143)`
+/// - `bezel_ipad_portrait.png` (1144×1480): measured screen `(116, 121, 1026, 1335)` -> `pad = (116, 121, 117, 144)`
+/// - `bezel_ipad_landscape.png` (1480×1144): measured screen `(121, 117, 1335, 1027)` -> `pad = (121, 117, 144, 116)`
 pub fn bezel_inner_ratios(bezel: DeviceBezel, landscape: bool) -> (f32, f32, f32, f32) {
     match (bezel, landscape) {
         (DeviceBezel::IPhoneX, false) => (42.0 / 577.0, 66.0 / 1212.0, 37.0 / 577.0, 66.0 / 1212.0),
         (DeviceBezel::IPhoneX, true) => (66.0 / 1212.0, 37.0 / 576.0, 66.0 / 1212.0, 41.0 / 576.0),
         (DeviceBezel::Classic, false) => (34.0 / 783.0, 196.0 / 1581.0, 40.0 / 783.0, 210.0 / 1581.0),
         (DeviceBezel::Classic, true) => (196.0 / 1581.0, 40.0 / 783.0, 210.0 / 1581.0, 34.0 / 783.0),
-        (DeviceBezel::IPad, false) => (115.0 / 1144.0, 120.0 / 1480.0, 116.0 / 1144.0, 143.0 / 1480.0),
-        (DeviceBezel::IPad, true) => (120.0 / 1480.0, 116.0 / 1144.0, 143.0 / 1480.0, 115.0 / 1144.0),
+        (DeviceBezel::IPad, false) => (116.0 / 1144.0, 121.0 / 1480.0, 117.0 / 1144.0, 144.0 / 1480.0),
+        (DeviceBezel::IPad, true) => (121.0 / 1480.0, 117.0 / 1144.0, 144.0 / 1480.0, 116.0 / 1144.0),
     }
 }
 
+/// Fixed logical 9-slice padding `(left, top, right, bottom)` for the white iPad frame, matching
+/// original ApowerMirror `AppleMirrorForm.cs` (`ContentPadThis`) so the iPad border stays sleek
+/// and never bloats or distorts across 4:3, 11", Air, or Mini aspect ratios.
+pub fn ipad_bezel_padding(landscape: bool) -> (f32, f32, f32, f32) {
+    if landscape {
+        (56.0, 44.0, 60.0, 44.0)
+    } else {
+        (44.0, 56.0, 44.0, 60.0)
+    }
+}
+
+fn ipad_bezel_padding_clamped(phone_rect: Rect, landscape: bool) -> (f32, f32, f32, f32) {
+    let (l, t, r, b) = ipad_bezel_padding(landscape);
+    let sx = ((phone_rect.width() * 0.36) / (l + r)).min(1.0);
+    let sy = ((phone_rect.height() * 0.36) / (t + b)).min(1.0);
+    let s = sx.min(sy);
+    (l * s, t * s, r * s, b * s)
+}
+
 fn compute_bezel_inner_rect(phone_rect: Rect, bezel: DeviceBezel, landscape: bool) -> Rect {
+    if bezel == DeviceBezel::IPad {
+        let (l, t, r, b) = ipad_bezel_padding_clamped(phone_rect, landscape);
+        return Rect::from_min_max(
+            Pos2::new(phone_rect.left() + l, phone_rect.top() + t),
+            Pos2::new(phone_rect.right() - r, phone_rect.bottom() - b),
+        );
+    }
     let (l, t, r, b) = bezel_inner_ratios(bezel, landscape);
     let w = phone_rect.width();
     let h = phone_rect.height();
     // For iPhone X (drawn OVER video), extend 2px under the opaque bezel border so zero seam appears.
-    // For Classic/iPad (drawn UNDER video), inset 0px so video fits cleanly inside the bezel border.
+    // For Classic (transparent cutout), inset 0px so video fits cleanly inside the bezel border.
     let bleed = if bezel == DeviceBezel::IPhoneX { 2.0 } else { 0.0 };
     Rect::from_min_max(
         Pos2::new(phone_rect.left() + w * l - bleed, phone_rect.top() + h * t - bleed),
@@ -2801,7 +3082,7 @@ fn fit_aspect_rect(outer: Rect, video_sz: (u32, u32), stretch: bool) -> Rect {
     }
     let src_ar = (video_sz.0 as f32) / (video_sz.1 as f32);
     let dst_ar = outer.width() / outer.height().max(1.0);
-    if ((dst_ar / src_ar) - 1.0).abs() < 0.015 {
+    if ((dst_ar / src_ar) - 1.0).abs() < 0.004 {
         return outer;
     }
     if dst_ar > src_ar {
@@ -2818,5 +3099,56 @@ fn fit_aspect_rect(outer: Rect, video_sz: (u32, u32), stretch: bool) -> Rect {
             Pos2::new(outer.left(), outer.top() + dy),
             Pos2::new(outer.right(), outer.bottom() - dy),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipad_bezel_ratios_and_fixed_padding_match_apowermirror() {
+        let (pl, pt, pr, pb) = bezel_inner_ratios(DeviceBezel::IPad, false);
+        assert!(pl > 0.08 && pl < 0.14);
+        assert!(pt > 0.06 && pt < 0.12);
+        assert!(pr > 0.08 && pr < 0.14);
+        assert!(pb > 0.08 && pb < 0.14);
+
+        let (ll, lt, lr, lb) = bezel_inner_ratios(DeviceBezel::IPad, true);
+        assert!(ll > 0.06 && ll < 0.12);
+        assert!(lt > 0.08 && lt < 0.14);
+        assert!(lr > 0.08 && lr < 0.14);
+        assert!(lb > 0.08 && lb < 0.14);
+
+        // Portrait iPad layout: no floating black top-pill band; white bezel uses fixed padding.
+        let mut st_p = AppState::new(AppConfig::default(), "TestGPU".to_string(), true, true);
+        st_p.bezel = DeviceBezel::IPad;
+        st_p.video_w = 1536;
+        st_p.video_h = 2048;
+        let (phone_p, video_p, _tb_p) = compute_mirror_layout(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 960.0)),
+            &st_p,
+        );
+        assert!(phone_p.top() <= 1.0, "iPad portrait should have zero top-pill gap");
+        let (ip_l, ip_t, ip_r, ip_b) = ipad_bezel_padding(false);
+        assert!(video_p.left() >= phone_p.left() + ip_l - 1.0);
+        assert!(video_p.top() >= phone_p.top() + ip_t - 1.0);
+        assert!(video_p.right() <= phone_p.right() - ip_r + 1.0);
+        assert!(video_p.bottom() <= phone_p.bottom() - ip_b + 1.0);
+
+        // Landscape iPad layout: video fits inside fixed landscape bezel padding cleanly.
+        let mut st_l = AppState::new(AppConfig::default(), "TestGPU".to_string(), true, true);
+        st_l.bezel = DeviceBezel::IPad;
+        st_l.video_w = 2048;
+        st_l.video_h = 1536;
+        let (phone_l, video_l, _tb_l) = compute_mirror_layout(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 840.0)),
+            &st_l,
+        );
+        let (il_l, il_t, il_r, il_b) = ipad_bezel_padding(true);
+        assert!(video_l.left() >= phone_l.left() + il_l - 1.0);
+        assert!(video_l.top() >= phone_l.top() + il_t - 1.0);
+        assert!(video_l.right() <= phone_l.right() - il_r + 1.0);
+        assert!(video_l.bottom() <= phone_l.bottom() - il_b + 1.0);
     }
 }

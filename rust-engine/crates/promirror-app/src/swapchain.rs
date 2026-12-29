@@ -127,6 +127,8 @@ impl SwapChainWrap {
         h: u32,
         low_latency: bool,
     ) -> windows::core::Result<Self> {
+        let w = w.max(64) & !1;
+        let h = h.max(64) & !1;
         unsafe {
             let copy = (DXGI_SWAP_EFFECT_DISCARD, 2u32, 0u32);
             let flip = (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, 0u32);
@@ -193,8 +195,8 @@ impl SwapChainWrap {
     }
 
     pub fn resize(&mut self, ctx: &D3d11Context, w: u32, h: u32) {
-        let w = w.max(64);
-        let h = h.max(64);
+        let w = w.max(64) & !1;
+        let h = h.max(64) & !1;
         let size_changed = w != self.w || h != self.h;
         if !size_changed && self.rtv.is_some() {
             return;

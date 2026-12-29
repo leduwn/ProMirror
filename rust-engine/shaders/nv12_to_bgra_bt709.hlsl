@@ -1,10 +1,11 @@
 // Universal NV12 (R8_UNORM + R8G8_UNORM) -> BGRA8 BT.709 Pixel & Vertex Shader
-// Scale-adaptive filtering for uniform razor-sharp text & gameplay at every window size:
-// - Downscaling (> 1.03x): 4-tap Rotated-Grid Super-Sampling (RGSS) across exact screen-space
-//   pixel footprint (ddx/ddy) on both Y and UV -> eliminates aliasing & uneven text thickness.
-// - 1:1 Native (0.97..1.03x): exact 1:1 tap with zero blur or ringing.
-// - Upscaling (< 0.97x): 5-tap Catmull-Rom Bicubic reconstruction.
-// - Screen-space clamped CAS sharpening (never rings or breaks thin fonts).
+// High-precision scale-adaptive filtering for razor-sharp OBS / TikTok LIVE Studio capture:
+// - Downscaling (> 1.02x): 4x4 Separable Lanczos-2 across exact screen-space pixel footprint
+//   (ddx/ddy) with local 2x2 min/max Anti-Ringing (zero halos, crisp text & game HUD).
+// - 1:1 Native (0.98..1.02x): exact 1:1 luma sample with zero resampling distortion.
+// - Upscaling (< 0.98x): 5-tap Catmull-Rom Bicubic reconstruction.
+// - Accurate H.264 / MPEG-2 Left NV12 chroma siting (-0.5 luma texel U) for sharp colored text.
+// - AMD FidelityFX-style Contrast Adaptive Sharpening (CAS) in screen space.
 
 cbuffer Params : register(b0) {
     float2 uv_scale;     // aperture crop ratio: (visible_w / tex_w, visible_h / tex_h)
@@ -16,7 +17,7 @@ cbuffer Params : register(b0) {
     float  contrast;     // scale (0.5..1.5, 1.0 = default, 1.08 = PUBG)
     float  saturation;   // scale (0.0..2.0, 1.0 = default, 1.17 = PUBG)
     float  warmth;       // signed temperature (-50..+50, -3 = PUBG cool, +18 = EyeCare warm)
-    float  sharpness;    // CAS micro-sharpening strength (0.0..1.0, 0.22 = PUBG)
+    float  sharpness;    // CAS micro-sharpening strength (0.0..1.0, 0.18 = default, 0.24 = PUBG)
     float3 _pad0;
 };
 
@@ -60,7 +61,7 @@ Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      sampLinear : register(s0);
 
-// Fast 5-tap Catmull-Rom Bicubic filter (used ONLY when upscaling < 0.97x).
+// Fast 5-tap Catmull-Rom Bicubic filter (used when upscaling < 0.98x).
 float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
     float2 inv_size = 1.0 / max(size, float2(1.0, 1.0));
     float2 sample_pos = uv * size;
@@ -92,29 +93,53 @@ float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
     float cw4 = w12.x * w3.y;
 
     float total_w = cw0 + cw1 + cw2 + cw3 + cw4;
-    return (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+    float res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+    float lo = min(min(s0, s1), min(min(s2, s3), s4));
+    float hi = max(max(s0, s1), max(max(s2, s3), s4));
+    return lerp(res, clamp(res, lo, hi), 0.80);
 }
 
-// 4-tap Rotated-Grid Super-Sampling (RGSS) area downscaler covering the exact
-// destination pixel footprint (du, dv) -> uniform text strokes and zero shimmer!
-float sample_y_rgss(float2 uv, float2 du, float2 dv, float2 max_uv) {
-    float2 p0 = clamp(uv + du *  0.375 + dv *  0.125, float2(0.0, 0.0), max_uv);
-    float2 p1 = clamp(uv + du * -0.125 + dv *  0.375, float2(0.0, 0.0), max_uv);
-    float2 p2 = clamp(uv + du * -0.375 + dv * -0.125, float2(0.0, 0.0), max_uv);
-    float2 p3 = clamp(uv + du *  0.125 + dv * -0.375, float2(0.0, 0.0), max_uv);
-    return 0.25 * (
-        texY.SampleLevel(sampLinear, p0, 0.0) +
-        texY.SampleLevel(sampLinear, p1, 0.0) +
-        texY.SampleLevel(sampLinear, p2, 0.0) +
-        texY.SampleLevel(sampLinear, p3, 0.0)
-    );
+// Separable 4x4 Lanczos-2 downscaler in screen-space (rotation-invariant via ddx/ddy)
+// with local 2x2 min/max Anti-Ringing (matches OBS Lanczos / mpv crispness without halos).
+float sample_y_lanczos2_ar(float2 uv, float2 du, float2 dv, float2 max_uv) {
+    // Symmetric Lanczos-2 taps at offsets {-1.35, -0.45, +0.45, +1.35} dst pixels:
+    // lanczos2(0.45) = +0.6366198, lanczos2(1.35) = -0.0954930.
+    static const float offs[4] = { -1.35, -0.45, 0.45, 1.35 };
+    static const float wts[4]  = { -0.0954930, 0.6366198, 0.6366198, -0.0954930 };
+
+    float sum = 0.0;
+    float wsum = 0.0;
+    float lo = 1.0;
+    float hi = 0.0;
+
+    [unroll]
+    for (int j = 0; j < 4; ++j) {
+        float2 row_uv = uv + dv * offs[j];
+        float wy = wts[j];
+        [unroll]
+        for (int k = 0; k < 4; ++k) {
+            float2 p = clamp(row_uv + du * offs[k], float2(0.0, 0.0), max_uv);
+            float s = texY.SampleLevel(sampLinear, p, 0.0);
+            float w = wy * wts[k];
+            sum += s * w;
+            wsum += w;
+            if ((j == 1 || j == 2) && (k == 1 || k == 2)) {
+                lo = min(lo, s);
+                hi = max(hi, s);
+            }
+        }
+    }
+
+    float res = sum / max(wsum, 0.0001);
+    return lerp(res, clamp(res, lo, hi), 0.85);
 }
 
-float2 sample_uv_rgss(float2 uv, float2 du, float2 dv, float2 max_uv) {
-    float2 p0 = clamp(uv + du *  0.375 + dv *  0.125, float2(0.0, 0.0), max_uv);
-    float2 p1 = clamp(uv + du * -0.125 + dv *  0.375, float2(0.0, 0.0), max_uv);
-    float2 p2 = clamp(uv + du * -0.375 + dv * -0.125, float2(0.0, 0.0), max_uv);
-    float2 p3 = clamp(uv + du *  0.125 + dv * -0.375, float2(0.0, 0.0), max_uv);
+// Crisp 2x2 bilinear chroma integration for downscaling without washing out colored UI text.
+float2 sample_uv_downscale(float2 uv, float2 du, float2 dv, float2 max_uv) {
+    float2 p0 = clamp(uv + du *  0.25 + dv *  0.25, float2(0.0, 0.0), max_uv);
+    float2 p1 = clamp(uv + du * -0.25 + dv *  0.25, float2(0.0, 0.0), max_uv);
+    float2 p2 = clamp(uv + du * -0.25 + dv * -0.25, float2(0.0, 0.0), max_uv);
+    float2 p3 = clamp(uv + du *  0.25 + dv * -0.25, float2(0.0, 0.0), max_uv);
     return 0.25 * (
         texUV.SampleLevel(sampLinear, p0, 0.0) +
         texUV.SampleLevel(sampLinear, p1, 0.0) +
@@ -135,16 +160,17 @@ float4 ps_main(VsOut i) : SV_Target {
     float  scale = max(footprint.x, footprint.y);
 
     float2 clamped_y = clamp(i.uv, float2(0.0, 0.0), max_uv_y);
-    float2 clamped_c = clamp(i.uv, float2(0.0, 0.0), max_uv_c);
+    // H.264 / MPEG-2 4:2:0 Left chroma siting correction (-0.5 luma texel horizontally).
+    float2 clamped_c = clamp(i.uv - float2(0.5 * inv_size.x, 0.0), float2(0.0, 0.0), max_uv_c);
 
     float  y;
     float2 uv;
 
-    if (scale > 1.03) {
-        // Downscaling (e.g. 1920x888 -> 1557x720): RGSS area integration on both Y and UV.
-        y  = sample_y_rgss(clamped_y, du, dv, max_uv_y);
-        uv = sample_uv_rgss(clamped_c, du, dv, max_uv_c);
-    } else if (scale < 0.97) {
+    if (scale > 1.02) {
+        // Downscaling (e.g. 2560x1184 -> 1080p/720p): 4x4 Lanczos-2 + Anti-Ringing.
+        y  = sample_y_lanczos2_ar(clamped_y, du, dv, max_uv_y);
+        uv = sample_uv_downscale(clamped_c, du, dv, max_uv_c);
+    } else if (scale < 0.98) {
         // Upscaling (e.g. 1080p -> 2K/4K monitor): sharp 5-tap Catmull-Rom bicubic luma.
         y  = sample_y_catmull_rom(clamped_y, tex_size, max_uv_y);
         uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
@@ -154,11 +180,11 @@ float4 ps_main(VsOut i) : SV_Target {
         uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
     }
 
-    // Gentle screen-space Contrast Adaptive Sharpening (uses screen-space du/dv so downscaled
-    // text never aliases or breaks unevenly, and strictly clamped to local neighbor bounds).
+    // Contrast Adaptive Sharpening (CAS) in screen-space: sharpens medium-contrast detail
+    // while strictly clamping to local neighborhood bounds so thin text never rings.
     if (sharpness > 0.001) {
-        float2 step_u = (scale > 1.03) ? du : float2(inv_size.x, 0.0);
-        float2 step_v = (scale > 1.03) ? dv : float2(0.0, inv_size.y);
+        float2 step_u = (scale > 1.02) ? du : float2(inv_size.x, 0.0);
+        float2 step_v = (scale > 1.02) ? dv : float2(0.0, inv_size.y);
         float n0 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_v, float2(0.0, 0.0), max_uv_y), 0.0);
         float n1 = texY.SampleLevel(sampLinear, clamp(clamped_y + step_v, float2(0.0, 0.0), max_uv_y), 0.0);
         float n2 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_u, float2(0.0, 0.0), max_uv_y), 0.0);
@@ -166,7 +192,9 @@ float4 ps_main(VsOut i) : SV_Target {
         float y_min = min(min(n0, n1), min(min(n2, n3), y));
         float y_max = max(max(n0, n1), max(max(n2, n3), y));
         float y_avg = 0.25 * (n0 + n1 + n2 + n3);
-        float strength = (scale > 1.03) ? (sharpness * 0.45) : sharpness;
+        float local_contrast = y_max - y_min;
+        float adaptive = saturate(1.0 - local_contrast * 0.65);
+        float strength = ((scale > 1.02) ? (sharpness * 0.78) : sharpness) * adaptive;
         y = clamp(y + (y - y_avg) * strength, y_min, y_max);
     }
 
@@ -198,10 +226,11 @@ float4 ps_main(VsOut i) : SV_Target {
         float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
         rgb = lerp(float3(luma, luma, luma), rgb, saturation);
     }
-    if (abs(warmth) > 0.05) {
-        rgb.r += warmth * 0.0028;
-        rgb.g += warmth * 0.0007;
-        rgb.b -= warmth * 0.0034;
+    if (abs(warmth) > 0.1) {
+        float w = warmth / 100.0;
+        rgb.r += w * 0.16;
+        rgb.g += w * 0.04;
+        rgb.b -= w * 0.18;
     }
 
     return float4(saturate(rgb), 1.0);

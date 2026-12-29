@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -80,9 +80,9 @@ use crate::presenter::{
 };
 use crate::swapchain::SwapChainWrap;
 use crate::ui::{
-    bezel_inner_ratios, compute_mirror_layout, configure_light_theme, render_ui, AppState,
-    DeviceBezel, ScreenPage, UiActions, UsbGuideStage, CARD_SHADOW_PAD, TOOLBAR_LANDSCAPE_OPEN_H,
-    TOOLBAR_PORTRAIT_CLOSED_W, TOOLBAR_PORTRAIT_OPEN_W, TOP_PILL_BAND_H,
+    bezel_inner_ratios, compute_mirror_layout, configure_light_theme, ipad_bezel_padding,
+    render_ui, AppState, DeviceBezel, ScreenPage, UiActions, UsbGuideStage, CARD_SHADOW_PAD,
+    TOOLBAR_LANDSCAPE_OPEN_H, TOOLBAR_PORTRAIT_CLOSED_W, TOOLBAR_PORTRAIT_OPEN_W, TOP_PILL_BAND_H,
 };
 
 const MAX_DEVICE_WINDOWS: usize = 4;
@@ -351,13 +351,31 @@ impl MirrorWindowSlot {
 
         let title = self.output_title();
         let app_icon = load_app_window_icon();
+        // Start directly at the exact current video cutout size (even physical pixels) so OBS /
+        // TikTok LIVE Studio never latches onto a tiny 360x640 placeholder on frame 1!
+        let (init_w, init_h) = {
+            let sz = self.window.inner_size();
+            let ppp = self.window.scale_factor() as f32;
+            if sz.width >= 64 && sz.height >= 64 {
+                let screen = Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(sz.width as f32 / ppp, sz.height as f32 / ppp),
+                );
+                let (_pr, vr, _tb) = compute_mirror_layout(screen, &self.state);
+                let w = ((vr.width() * ppp).round().max(64.0) as u32) & !1;
+                let h = ((vr.height() * ppp).round().max(64.0) as u32) & !1;
+                (w, h)
+            } else {
+                (720u32, 1280u32)
+            }
+        };
         let mut attrs = WindowAttributes::default()
             .with_title(&title)
             .with_decorations(false)
             .with_transparent(false)
             .with_resizable(false)
             .with_visible(false)
-            .with_inner_size(LogicalSize::new(360.0, 640.0))
+            .with_inner_size(PhysicalSize::new(init_w, init_h))
             .with_window_level(if self.state.config.topmost {
                 WindowLevel::AlwaysOnTop
             } else {
@@ -457,8 +475,10 @@ impl MirrorWindowSlot {
 
         let x = ox + (video_rect.left() * ppp).round() as i32;
         let y = oy + (video_rect.top() * ppp).round() as i32;
-        let w = (video_rect.width() * ppp).round().max(64.0) as i32;
-        let h = (video_rect.height() * ppp).round().max(64.0) as i32;
+        // Snap Output window & swapchain to exact EVEN physical pixels (matches ApowerMirror
+        // `Width / 2 * 2, Height / 2 * 2`) so OBS / TikTok NV12/YUV420 encoders never blur by 1px.
+        let w = ((video_rect.width() * ppp).round().max(64.0) as i32) & !1;
+        let h = ((video_rect.height() * ppp).round().max(64.0) as i32) & !1;
         let bounds = (x, y, w, h);
 
         let size_changed = out.last_bounds.2 != w || out.last_bounds.3 != h;
@@ -525,6 +545,8 @@ impl MirrorWindowSlot {
         }
         let landscape = vw > vh;
         let ar = (vw as f64) / (vh as f64);
+        let scale = self.window.scale_factor().max(1.0);
+        let ipad_bezel = !self.state.config.borderless_video && self.state.bezel == DeviceBezel::IPad;
 
         let tb_extra_w = if !landscape && !self.state.simple_mode {
             if self.state.toolbar_open {
@@ -536,44 +558,64 @@ impl MirrorWindowSlot {
             0.0
         };
         let tb_extra_h = if !landscape {
-            TOP_PILL_BAND_H as f64
+            if ipad_bezel { 0.0 } else { TOP_PILL_BAND_H as f64 }
         } else if !self.state.simple_mode && self.state.toolbar_open {
             TOOLBAR_LANDSCAPE_OPEN_H as f64
+        } else if ipad_bezel {
+            if self.state.simple_mode { 0.0 } else { 22.0 }
         } else {
             TOP_PILL_BAND_H as f64
-        };
-
-        let (inner_rx, inner_ry) = if self.state.config.borderless_video {
-            (1.0f64, 1.0f64)
-        } else {
-            let (l, t, r, b) = bezel_inner_ratios(self.state.bezel, landscape);
-            ((1.0 - l - r) as f64, (1.0 - t - b) as f64)
         };
 
         let avail_phone_w = (max_w_budget - tb_extra_w).max(220.0);
         let avail_phone_h = (max_h_budget - tb_extra_h).max(220.0);
 
-        let mut ph = avail_phone_h.min(if landscape {
-            if self.state.bezel == DeviceBezel::IPad {
-                (avail_phone_h * 0.86).clamp(560.0, 840.0)
-            } else {
-                (avail_phone_h * 0.80).clamp(520.0, 760.0)
+        // Cap video size at its true native physical resolution (never needlessly upscale on 4K
+        // displays) while allowing up to 90-93% of work area (matching ApowerMirror `CalcSizeForShow`)
+        // so OBS / TikTok LIVE Studio capture the Output window at maximum crisp resolution!
+        let native_h_logical = (vh as f64) / scale;
+        let (pw, ph) = if ipad_bezel {
+            let (pl, pt, pr, pb) = ipad_bezel_padding(landscape);
+            let pad_w = (pl + pr) as f64;
+            let pad_h = (pt + pb) as f64;
+            let max_vid_w = (avail_phone_w - pad_w).max(160.0);
+            let max_vid_h = (avail_phone_h - pad_h).max(160.0);
+            let target_vid_h = max_vid_h
+                .min(native_h_logical.max(520.0))
+                .min(avail_phone_h * 0.92 - pad_h)
+                .max(360.0);
+            let mut vh_out = target_vid_h.min(max_vid_h);
+            let mut vw_out = vh_out * ar;
+            if vw_out > max_vid_w {
+                vw_out = max_vid_w;
+                vh_out = vw_out / ar;
             }
+            (vw_out + pad_w, vh_out + pad_h)
         } else {
-            (avail_phone_h * 0.90).clamp(620.0, 900.0)
-        });
-        let mut pw = (ph * inner_ry * ar) / inner_rx;
-
-        if pw > avail_phone_w {
-            let s = avail_phone_w / pw;
-            pw = avail_phone_w;
-            ph *= s;
-        }
-        if ph > avail_phone_h {
-            let s = avail_phone_h / ph;
-            ph = avail_phone_h;
-            pw *= s;
-        }
+            let (inner_rx, inner_ry) = if self.state.config.borderless_video {
+                (1.0f64, 1.0f64)
+            } else {
+                let (l, t, r, b) = bezel_inner_ratios(self.state.bezel, landscape);
+                ((1.0 - l - r) as f64, (1.0 - t - b) as f64)
+            };
+            let target_fill = if landscape { 0.90 } else { 0.93 };
+            let native_ph = native_h_logical / inner_ry;
+            let mut ph = avail_phone_h
+                .min(native_ph.max(520.0))
+                .min(avail_phone_h * target_fill);
+            let mut pw = (ph * inner_ry * ar) / inner_rx;
+            if pw > avail_phone_w {
+                let s = avail_phone_w / pw;
+                pw = avail_phone_w;
+                ph *= s;
+            }
+            if ph > avail_phone_h {
+                let s = avail_phone_h / ph;
+                ph = avail_phone_h;
+                pw *= s;
+            }
+            (pw, ph)
+        };
 
         Some(((pw + tb_extra_w).max(280.0), (ph + tb_extra_h).max(280.0)))
     }
