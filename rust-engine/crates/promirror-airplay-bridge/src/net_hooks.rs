@@ -12,9 +12,24 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
-    setsockopt, WSAGetLastError, WSASetLastError, AF_INET, IPPROTO_TCP, SOCKADDR_IN, SOCKET,
-    SOL_SOCKET, SO_RCVBUF, SO_REUSEADDR, TCP_NODELAY,
+    setsockopt, WSAGetLastError, WSASetLastError, AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR,
+    SOCKADDR_IN, SOCKET, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, TCP_NODELAY,
 };
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAIoctl(
+        s: SOCKET,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *const c_void,
+    ) -> c_int;
+}
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling, SetPriorityClass,
@@ -24,16 +39,28 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::iat_hook::{
-    patch_iat_if_matches, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W, RVA_IAT_SEND_ARP,
-    RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
+    patch_iat_if_matches, RVA_IAT_ACCEPT, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W,
+    RVA_IAT_SEND_ARP, RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_ACCEPT, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
 };
 
 const AIRPLAY_SO_RCVBUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB for jitter-free 2K 60fps AirPlay bursts
+/// `_WSAIOW(IOC_VENDOR, 23)` — disables Windows' 40-200ms TCP Delayed ACK on unidirectional AirPlay video.
+const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+/// `_WSAIOW(IOC_VENDOR, 4)` — fast TCP keepalive to detect dropped Wi-Fi sessions in ~8s.
+const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+
+#[repr(C)]
+struct TcpKeepalive {
+    onoff: u32,
+    keepalivetime_ms: u32,
+    keepaliveinterval_ms: u32,
+}
 
 type FnLoadLibraryExW = unsafe extern "system" fn(PCWSTR, HANDLE, u32) -> HMODULE;
 type FnGethostbyname = unsafe extern "system" fn(*const c_char) -> *mut Hostent;
 type FnSendArp = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
 type FnSetsockopt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
+type FnAccept = unsafe extern "system" fn(SOCKET, *mut SOCKADDR, *mut c_int) -> SOCKET;
 
 #[repr(C)]
 struct Hostent {
@@ -49,6 +76,7 @@ static ORIG_LOAD_LIBRARY_EX_W: OnceLock<FnLoadLibraryExW> = OnceLock::new();
 static ORIG_GETHOSTBYNAME: OnceLock<FnGethostbyname> = OnceLock::new();
 static ORIG_SEND_ARP: OnceLock<FnSendArp> = OnceLock::new();
 static ORIG_SETSOCKOPT: OnceLock<FnSetsockopt> = OnceLock::new();
+static ORIG_ACCEPT: OnceLock<FnAccept> = OnceLock::new();
 
 pub fn preserve_timer_and_boost_priority() {
     unsafe {
@@ -148,6 +176,30 @@ pub unsafe fn install_network_hooks(
                     p as *const c_void,
                     hooked_setsockopt as *const c_void,
                     "libshairplay!setsockopt",
+                ) {
+                    applied += 1;
+                }
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"accept\0".as_ptr())) {
+            let f: FnAccept = std::mem::transmute(p);
+            let _ = ORIG_ACCEPT.set(f);
+            if patch_iat_if_matches(
+                h_airplay,
+                RVA_IAT_ACCEPT,
+                p as *const c_void,
+                hooked_accept as *const c_void,
+                "libairplay!accept",
+            ) {
+                applied += 1;
+            }
+            if let Some(h_sh) = h_shairplay {
+                if patch_iat_if_matches(
+                    h_sh,
+                    RVA_SHAIRPLAY_IAT_ACCEPT,
+                    p as *const c_void,
+                    hooked_accept as *const c_void,
+                    "libshairplay!accept",
                 ) {
                     applied += 1;
                 }
@@ -355,6 +407,65 @@ unsafe extern "system" fn hooked_send_arp(
     ret
 }
 
+unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
+    let saved = WSAGetLastError();
+    let rcv_buf = AIRPLAY_SO_RCVBUF_BYTES.to_ne_bytes();
+    let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
+    let nodelay = 1i32.to_ne_bytes();
+    let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
+    if accepted_client {
+        let keepalive = 1i32.to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, Some(&keepalive));
+        let mut ka = TcpKeepalive {
+            onoff: 1,
+            keepalivetime_ms: 3000,
+            keepaliveinterval_ms: 1000,
+        };
+        let mut returned = 0u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_KEEPALIVE_VALS,
+            &mut ka as *mut TcpKeepalive as *const c_void,
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        // Acknowledge every AirPlay video TCP segment immediately (kills 40-200ms Delayed ACK spikes).
+        let mut ack_freq = 1u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_TCP_SET_ACK_FREQUENCY,
+            &mut ack_freq as *mut u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+    WSASetLastError(saved.0);
+}
+
+unsafe extern "system" fn hooked_accept(
+    s: SOCKET,
+    addr: *mut SOCKADDR,
+    addrlen: *mut c_int,
+) -> SOCKET {
+    let orig = match ORIG_ACCEPT.get() {
+        Some(f) => *f,
+        None => return INVALID_SOCKET,
+    };
+    let client = orig(s, addr, addrlen);
+    if client != INVALID_SOCKET {
+        tune_airplay_socket(client, true);
+    }
+    client
+}
+
 unsafe extern "system" fn hooked_setsockopt(
     s: SOCKET,
     level: c_int,
@@ -368,12 +479,7 @@ unsafe extern "system" fn hooked_setsockopt(
     };
     let ret = orig(s, level, optname, optval, optlen);
     if ret == 0 && level == SOL_SOCKET && optname == SO_REUSEADDR {
-        let saved = WSAGetLastError();
-        let rcv_buf = AIRPLAY_SO_RCVBUF_BYTES.to_ne_bytes();
-        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
-        let nodelay = 1i32.to_ne_bytes();
-        let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
-        WSASetLastError(saved.0);
+        tune_airplay_socket(s, false);
     }
     ret
 }

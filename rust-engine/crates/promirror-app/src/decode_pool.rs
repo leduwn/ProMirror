@@ -15,8 +15,10 @@ use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use winit::event_loop::EventLoopProxy;
 
 const STALE_FRAME: Duration = Duration::from_millis(30);
-const AIRPLAY_MIN_SPACING: Duration = Duration::from_millis(14);
-const AIRPLAY_MAX_HOLD: Duration = Duration::from_millis(14);
+/// AirPlay Wi-Fi frames arrive with normal jitter (7-25ms); only separate true TCP-coalesced
+/// bursts (< 6ms apart) instead of holding every normal frame and adding standing latency.
+const AIRPLAY_MIN_SPACING: Duration = Duration::from_millis(6);
+const AIRPLAY_MAX_HOLD: Duration = Duration::from_millis(6);
 /// USB CMIO frames arrive smoothly paced from iOS hardware; release immediately for <1ms E2E.
 const USB_MIN_SPACING: Duration = Duration::ZERO;
 const USB_MAX_HOLD: Duration = Duration::ZERO;
