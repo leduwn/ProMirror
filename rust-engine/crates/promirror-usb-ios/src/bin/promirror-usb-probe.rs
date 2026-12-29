@@ -30,6 +30,8 @@ struct Args {
     cycle_cfg: bool,
     verbose: bool,
     duration_secs: u64,
+    display_w: f64,
+    display_h: f64,
     serial: Option<String>,
     dll_path: Option<String>,
     dump_h264: Option<String>,
@@ -77,6 +79,8 @@ fn parse_args() -> Args {
         cycle_cfg: false,
         verbose: false,
         duration_secs: 10,
+        display_w: 2560.0,
+        display_h: 1440.0,
         serial: None,
         dll_path: None,
         dump_h264: None,
@@ -98,6 +102,15 @@ fn parse_args() -> Args {
             "--duration" | "-d" => {
                 if let Some(v) = raw.get(i + 1) {
                     args.duration_secs = v.parse().unwrap_or(10);
+                    i += 1;
+                }
+            }
+            "--display" => {
+                if let Some(v) = raw.get(i + 1) {
+                    if let Some((w, h)) = v.split_once('x') {
+                        args.display_w = w.parse().unwrap_or(2560.0);
+                        args.display_h = h.parse().unwrap_or(1440.0);
+                    }
                     i += 1;
                 }
             }
@@ -149,6 +162,8 @@ fn parse_args() -> Args {
 fn run_stream<T: UsbTransport>(
     transport: T,
     duration_secs: u64,
+    display_w: f64,
+    display_h: f64,
     dump_h264: Option<&str>,
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -163,7 +178,10 @@ fn run_stream<T: UsbTransport>(
         rx_count: 0,
         tx_count: 0,
     };
-    let mut session = CmioSession::new(transport, CmioConfig::default());
+    let mut cfg = CmioConfig::default();
+    cfg.display_width = display_w;
+    cfg.display_height = display_h;
+    let mut session = CmioSession::new(transport, cfg);
     println!("[cmio] Sending initial 16-byte PING (ignoring timeout like FUN_1001db30)...");
     if let Err(e) = session.start() {
         println!("[cmio] Initial PING write returned: {e} — continuing to read ep IN...");
@@ -414,7 +432,7 @@ fn main() {
                     println!("[qt] Claiming QT interface after lockdown...");
                     println!("[qt] result: {:?}", t.claim_qt_interface_after_lockdown());
                 }
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
+                if let Err(e) = run_stream(t, args.duration_secs, args.display_w, args.display_h, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -427,7 +445,7 @@ fn main() {
         Backend::Libusb1 => match LibusbDynamicTransport::open_first_ready(dll, serial) {
             Ok(t) => {
                 println!("[libusb-1.0 x64] Opened iOS device: {:?}", t.device_info());
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
+                if let Err(e) = run_stream(t, args.duration_secs, args.display_w, args.display_h, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -470,7 +488,7 @@ fn main() {
                     println!("[qt] Claiming QT interface after lockdown...");
                     println!("[qt] result: {:?}", t.claim_qt_interface_after_lockdown());
                 }
-                if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
+                if let Err(e) = run_stream(t, args.duration_secs, args.display_w, args.display_h, args.dump_h264.as_deref(), args.verbose) {
                     eprintln!("[error] {e}");
                     std::process::exit(1);
                 }
@@ -478,7 +496,7 @@ fn main() {
             Err(e0) => match LibusbDynamicTransport::open_first_ready(dll, serial) {
                 Ok(t) => {
                     println!("[libusb-1.0 x64] Opened iOS device: {:?}", t.device_info());
-                    if let Err(e) = run_stream(t, args.duration_secs, args.dump_h264.as_deref(), args.verbose) {
+                    if let Err(e) = run_stream(t, args.duration_secs, args.display_w, args.display_h, args.dump_h264.as_deref(), args.verbose) {
                         eprintln!("[error] {e}");
                         std::process::exit(1);
                     }
