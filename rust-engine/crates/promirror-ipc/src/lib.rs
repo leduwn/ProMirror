@@ -36,7 +36,13 @@ mod tests {
                 pts_us: (i as i64) * 16_667,
                 capture_qpc: qpc_now(),
             };
-            assert!(producer.try_push(hdr, &payload).unwrap());
+            let written = if i % 3 == 0 {
+                let (prefix, body) = payload.split_at(7);
+                producer.try_push_prefixed(hdr, prefix, body)
+            } else {
+                producer.try_push(hdr, &payload)
+            };
+            assert!(written.unwrap());
             let got = consumer.try_pop(&mut out).expect("packet must be readable");
             let now = qpc_now();
             latencies_ms.push(qpc_delta_ms(got.capture_qpc, now));

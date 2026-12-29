@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11SamplerState, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_RENDER_TARGET, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_TEXTURE2D_DESC,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
     D3D11_VIEWPORT,
@@ -120,6 +120,7 @@ pub struct GpuVcamExporter {
     sampler: ID3D11SamplerState,
     cbuf: ID3D11Buffer,
     color_grading: ColorGrading,
+    nonblocking_readback: bool,
     yuy2_pair: Option<RtStagingPair>,
     nv12_y_pair: Option<RtStagingPair>,
     nv12_uv_pair: Option<RtStagingPair>,
@@ -174,6 +175,7 @@ impl GpuVcamExporter {
                 sampler: sampler.unwrap(),
                 cbuf: cbuf.unwrap(),
                 color_grading: ColorGrading::default(),
+                nonblocking_readback: false,
                 yuy2_pair: None,
                 nv12_y_pair: None,
                 nv12_uv_pair: None,
@@ -186,6 +188,10 @@ impl GpuVcamExporter {
     }
 
     /// Releases all GPU render targets & staging textures immediately when Virtual Camera is OFF.
+    pub fn set_nonblocking_readback(&mut self) {
+        self.nonblocking_readback = true;
+    }
+
     pub fn release_targets(&mut self) {
         self.yuy2_pair = None;
         self.nv12_y_pair = None;
@@ -405,8 +411,12 @@ impl GpuVcamExporter {
         dst: *mut u8,
     ) -> Result<()> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        self.context
-            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let flags = if self.nonblocking_readback {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        } else {
+            0
+        };
+        self.context.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))?;
         let pitch = mapped.RowPitch as usize;
         let src_base = mapped.pData as *const u8;
         if pitch == row_bytes {

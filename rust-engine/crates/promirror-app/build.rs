@@ -33,7 +33,7 @@ fn main() {
         .trim_start_matches(r"\\?\")
         .replace('\\', "\\\\");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.4.0".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").expect("Cargo package version");
     let parts: Vec<u16> = pkg_ver
         .split('.')
         .filter_map(|s| s.parse::<u16>().ok())

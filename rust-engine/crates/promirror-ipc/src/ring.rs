@@ -243,20 +243,26 @@ impl ShmRingProducer {
 
     /// Writes one packet (header + payload) into the ring buffer without blocking.
     /// Returns `Ok(true)` if written, `Ok(false)` if dropped due to full ring.
-    pub fn try_push(&self, mut header: PacketHeader, payload: &[u8]) -> io::Result<bool> {
+    pub fn try_push(&self, header: PacketHeader, payload: &[u8]) -> io::Result<bool> {
+        self.try_push_prefixed(header, &[], payload)
+    }
+
+    /// Writes two slices as one record, publishing the header and both slices together.
+    pub fn try_push_prefixed(&self, mut header: PacketHeader, prefix: &[u8], payload: &[u8]) -> io::Result<bool> {
         let cap = self.inner.capacity;
         let mask = (cap - 1) as u64;
         let hdr_sz = size_of::<PacketHeader>();
-        let record_sz = hdr_sz + align_up_8(payload.len());
+        let payload_len = prefix.len().saturating_add(payload.len());
 
-        if record_sz + hdr_sz > cap {
+        if payload_len > cap.saturating_sub(hdr_sz * 2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "packet larger than ring capacity",
             ));
         }
 
-        header.payload_len = payload.len() as u32;
+        let record_sz = hdr_sz + align_up_8(payload_len);
+        header.payload_len = payload_len as u32;
 
         let ring_hdr = self.inner.header();
         let write_pos = ring_hdr.write_pos.load(Ordering::Relaxed);
@@ -298,8 +304,12 @@ impl ShmRingProducer {
 
             let dst_off = (cur_write & mask) as usize;
             ptr::write_unaligned(base.add(dst_off) as *mut PacketHeader, header);
+            let dst_payload = base.add(dst_off + hdr_sz);
+            if !prefix.is_empty() {
+                ptr::copy_nonoverlapping(prefix.as_ptr(), dst_payload, prefix.len());
+            }
             if !payload.is_empty() {
-                ptr::copy_nonoverlapping(payload.as_ptr(), base.add(dst_off + hdr_sz), payload.len());
+                ptr::copy_nonoverlapping(payload.as_ptr(), dst_payload.add(prefix.len()), payload.len());
             }
         }
 
