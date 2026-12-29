@@ -85,8 +85,8 @@ impl StereoRing {
     }
 }
 
-/// 4-point Catmull-Rom cubic Hermite resampler with gentle ±0.25% adaptive clock-drift tracking
-/// so iPhone 44.1kHz stays rock-solid synced to PC 48kHz / 44.1kHz / 96kHz for hours.
+/// 4-point Catmull-Rom cubic Hermite resampler with gentle ±0.40% adaptive clock-drift tracking
+/// and zero-click excess burst trimming so iPhone 44.1kHz AirPlay & 48kHz USB stay locked at ~28ms.
 pub struct AdaptiveResampler {
     phase: f64,
     prev: [[f32; 2]; 4],
@@ -113,6 +113,10 @@ impl AdaptiveResampler {
         self.smooth_drift = 1.0;
     }
 
+    pub fn set_target_fill_ms(&mut self, target_fill_ms: f64) {
+        self.target_fill_ms = target_fill_ms.clamp(12.0, 120.0);
+    }
+
     /// Generates `out_frames` stereo `f32` samples into `out` (length >= `out_frames`),
     /// scaling by `gain` (`0.0` when muted).
     pub fn process(
@@ -126,8 +130,17 @@ impl AdaptiveResampler {
         let in_r = in_rate.max(8000) as f64;
         let out_r = out_rate.max(8000) as f64;
 
-        // Wait until ring has at least ~half target fill before un-priming to prevent startup clicks.
-        let min_prime = ((in_r * (self.target_fill_ms * 0.5)) / 1000.0) as usize;
+        // Wait until ring has ~85% of target fill (~24ms = ~2.2 AirPlay AAC-ELD packets)
+        // before un-priming so Wi-Fi jitter bursts don't immediately underrun on startup/resume.
+        let min_prime = ((in_r * (self.target_fill_ms * 0.85)) / 1000.0) as usize;
+        // Fast-trim threshold: iOS AirPlay bursts ~85ms of audio at start/resume; trim excess
+        // oldest samples down to `target_fill_ms + 2ms` (always keeping at least what's needed
+        // to serve `out.len()` without underrunning).
+        let needed_in = ((out.len() as f64) * (in_r / out_r)).ceil() as usize + 8;
+        let trim_to_frames = (((in_r * (self.target_fill_ms + 2.0)) / 1000.0) as usize).max(needed_in);
+        let max_burst_frames =
+            (((in_r * (self.target_fill_ms + 32.0)) / 1000.0) as usize).max(trim_to_frames + 128);
+
         if !self.primed {
             if ring.len() < min_prime.max(4) {
                 for s in out.iter_mut() {
@@ -135,19 +148,33 @@ impl AdaptiveResampler {
                 }
                 return;
             }
+            if ring.len() > max_burst_frames {
+                ring.advance(ring.len() - trim_to_frames);
+            }
             for i in 0..4 {
                 self.prev[i] = ring.peek(0).unwrap_or([0.0, 0.0]);
                 ring.advance(1);
             }
             self.phase = 0.0;
             self.primed = true;
+        } else if ring.len() > max_burst_frames {
+            // Smoothly jump forward while keeping prev[0..3] history blended so no pop occurs.
+            let drop_n = ring.len().saturating_sub(trim_to_frames);
+            if drop_n > 0 {
+                ring.advance(drop_n);
+                if let Some(new_next) = ring.peek(0) {
+                    let old = self.prev[3];
+                    self.prev[2] = [0.75 * old[0] + 0.25 * new_next[0], 0.75 * old[1] + 0.25 * new_next[1]];
+                    self.prev[3] = [0.35 * old[0] + 0.65 * new_next[0], 0.35 * old[1] + 0.65 * new_next[1]];
+                }
+            }
         }
 
-        // Gentle proportional clock-drift adjustment (±0.25% max — completely inaudible pitch shift).
+        // Gentle proportional clock-drift adjustment (±0.40% max — completely inaudible pitch shift).
         let fill_ms = (ring.len() as f64) * 1000.0 / in_r;
         let err_ms = fill_ms - self.target_fill_ms;
-        let desired_drift = (1.0 + err_ms * 0.00005).clamp(0.9975, 1.0025);
-        self.smooth_drift = self.smooth_drift * 0.98 + desired_drift * 0.02;
+        let desired_drift = (1.0 + err_ms * 0.0001).clamp(0.996, 1.004);
+        self.smooth_drift = self.smooth_drift * 0.96 + desired_drift * 0.04;
 
         let step = (in_r / out_r) * self.smooth_drift;
 
@@ -229,5 +256,32 @@ mod tests {
         assert_eq!(ring.underruns, 0);
         let peak = out.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
         assert!(peak > 0.45 && peak < 0.55, "unexpected peak amplitude: {peak}");
+    }
+
+    #[test]
+    fn airplay_90ms_startup_burst_trims_to_low_latency_without_underrun() {
+        let mut ring = StereoRing::new(16384);
+        let mut resampler = AdaptiveResampler::new(28.0);
+
+        // Simulate iOS AirPlay 90ms startup burst @ 44100 Hz (3969 frames)
+        let n_in = 3969;
+        let mut pcm = Vec::with_capacity(n_in * 4);
+        for i in 0..n_in {
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 44100.0).sin() * 12000.0)
+                as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        ring.push_i16_bytes(&pcm, 2);
+
+        // Pull 10ms @ 48000 Hz (480 frames)
+        let mut out = vec![[0.0f32; 2]; 480];
+        resampler.process(&mut ring, 44100, 48000, 1.0, &mut out);
+        assert_eq!(ring.underruns, 0);
+        let rem_ms = (ring.len() as f64) * 1000.0 / 44100.0;
+        assert!(
+            rem_ms <= 25.0 && rem_ms >= 15.0,
+            "expected trimmed buffer ~20ms after 10ms pull, got {rem_ms:.1}ms"
+        );
     }
 }

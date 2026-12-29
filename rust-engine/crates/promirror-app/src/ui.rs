@@ -132,6 +132,7 @@ pub struct AppState {
     pub audio_devices: Vec<AudioDeviceInfo>,
 
     // Telemetry
+    #[allow(dead_code)]
     pub adapter_name: String,
     pub hw_decode: bool,
     pub vcam_active: bool,
@@ -1254,13 +1255,21 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
             Pos2::new((screen.right() - tb_res).max(80.0), screen.bottom()),
         );
         // Attach toolbar right against the outer visual edge of the phone bezel!
-        let outer_inset_r = if show_bezel && state.bezel == DeviceBezel::IPhoneX {
-            p.width() * (12.0 / 577.0)
+        let outer_inset_r = if show_bezel {
+            match state.bezel {
+                DeviceBezel::IPhoneX => p.width() * (12.0 / 577.0),
+                DeviceBezel::IPad => p.width() * (34.0 / 1144.0),
+                DeviceBezel::Classic => 0.0,
+            }
         } else {
             0.0
         };
-        let top_offset = if show_bezel && state.bezel == DeviceBezel::IPhoneX {
-            p.height() * (68.0 / 1212.0)
+        let top_offset = if show_bezel {
+            match state.bezel {
+                DeviceBezel::IPhoneX => p.height() * (68.0 / 1212.0),
+                DeviceBezel::IPad => p.height() * (56.0 / 1480.0),
+                DeviceBezel::Classic => 28.0,
+            }
         } else {
             28.0
         };
@@ -1277,13 +1286,21 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
             Pos2::new(screen.left(), screen.top() + tb_res),
             screen.max,
         );
-        let left_offset = if show_bezel && state.bezel == DeviceBezel::IPhoneX {
-            p.width() * (68.0 / 1212.0)
+        let left_offset = if show_bezel {
+            match state.bezel {
+                DeviceBezel::IPhoneX => p.width() * (68.0 / 1212.0),
+                DeviceBezel::IPad => p.width() * (56.0 / 1480.0),
+                DeviceBezel::Classic => 36.0,
+            }
         } else {
             36.0
         };
-        let outer_inset_t = if show_bezel && state.bezel == DeviceBezel::IPhoneX {
-            p.height() * (11.0 / 576.0)
+        let outer_inset_t = if show_bezel {
+            match state.bezel {
+                DeviceBezel::IPhoneX => p.height() * (11.0 / 576.0),
+                DeviceBezel::IPad => p.height() * (34.0 / 1144.0),
+                DeviceBezel::Classic => 0.0,
+            }
         } else {
             0.0
         };
@@ -1291,7 +1308,8 @@ pub fn compute_mirror_layout(screen: Rect, state: &AppState) -> (Rect, Rect, Pos
     };
 
     let video_rect = if show_bezel {
-        compute_bezel_inner_rect(phone_rect, state.bezel, landscape)
+        let inner = compute_bezel_inner_rect(phone_rect, state.bezel, landscape);
+        fit_aspect_rect(inner, state.effective_video_size(), false)
     } else {
         fit_aspect_rect(
             phone_rect,
@@ -1696,7 +1714,7 @@ fn render_floating_toolbar(
             draw_chevron(
                 ui.painter(),
                 tab_r.center(),
-                ChevronDir::Down,
+                ChevronDir::Up,
                 4.5,
                 if resp.hovered() { BLUE_ACCENT } else { TEXT_SECONDARY },
             );
@@ -1751,7 +1769,7 @@ fn render_floating_toolbar(
         draw_chevron(
             ui.painter(),
             close_r.center(),
-            ChevronDir::Up,
+            ChevronDir::Down,
             4.5,
             if resp.hovered() { BLUE_ACCENT } else { TEXT_SECONDARY },
         );
@@ -1990,10 +2008,10 @@ fn render_settings_body(
                                 ui.spacing_mut().item_spacing.y = 8.0;
 
                                 // 1. Độ phân giải AirPlay
-                                section_heading(ui, "Cài đặt độ phân giải AirPlay");
+                                section_heading(ui, "Cài đặt độ phân giải AirPlay (iPhone & iPad • 60 FPS)");
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 18.0;
-                                    for (val, label) in [(0, "720P"), (1, "1080P"), (4, "2K")] {
+                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                    for (val, label) in [(0, "720P"), (1, "1080P"), (4, "2K"), (5, "4K / Gốc")] {
                                         if pro_radio(ui, state.config.airplay_resolution == val, label) {
                                             state.config.airplay_resolution = val;
                                             actions.quality_changed = Some(val);

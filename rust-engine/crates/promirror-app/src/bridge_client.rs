@@ -13,10 +13,15 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
+use winit::event_loop::EventLoopProxy;
+
+use crate::decode_pool::AppWakeEvent;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    Exited,
     Ready {
         airplay: bool,
         usb: bool,
@@ -79,6 +84,8 @@ impl BridgeClient {
         airplay_name: &str,
         quality: i32,
         enable_airplay: bool,
+        enable_usb: bool,
+        proxy: EventLoopProxy<AppWakeEvent>,
     ) -> Result<Self, String> {
         let bridge_exe = resolve_bridge_exe()?;
         let native_dir = resolve_native_dir(&bridge_exe);
@@ -100,6 +107,9 @@ impl BridgeClient {
             .creation_flags(CREATE_NO_WINDOW);
         if !enable_airplay {
             cmd.arg("--no-airplay");
+        }
+        if !enable_usb {
+            cmd.arg("--no-usb");
         }
 
         let mut child = cmd
@@ -133,11 +143,14 @@ impl BridgeClient {
                 .name("bridge-stdout".into())
                 .spawn(move || {
                     let reader = BufReader::new(out);
-                    for line in reader.lines().flatten() {
+                    for line in reader.lines().map_while(Result::ok) {
                         if let Some(ev) = parse_event_line(&line) {
-                            let _ = tx.send(ev);
+                            if tx.send(ev).is_err() { return }
+                            let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
                         }
                     }
+                    let _ = tx.send(BridgeEvent::Exited);
+                    let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
                 });
         }
 
@@ -310,8 +323,20 @@ impl Drop for BridgeClient {
             *guard = None;
         }
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            // Give libairplay.dll a brief grace window to send Bonjour mDNS goodbye cleanly.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(_)) = c.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !exited {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
         if !self.job.0.is_null() {
             unsafe {
@@ -346,21 +371,24 @@ fn resolve_bridge_exe() -> Result<PathBuf, String> {
 }
 
 fn resolve_native_dir(bridge_exe: &Path) -> PathBuf {
+    let has_airplay_dll = |d: &Path| {
+        d.join("libshairplay-1.dll").is_file() || d.join("libairplay.dll").is_file()
+    };
     if let Some(dir) = bridge_exe.parent() {
-        if dir.join("libairplay.dll").is_file() {
+        if has_airplay_dll(dir) {
             return dir.to_path_buf();
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("libairplay.dll").is_file() {
+            if has_airplay_dll(dir) {
                 return dir.to_path_buf();
             }
             let mut cur = Some(dir.to_path_buf());
             for _ in 0..8 {
                 if let Some(d) = cur {
                     let cand = d.join("native-core");
-                    if cand.join("libairplay.dll").is_file() {
+                    if has_airplay_dll(&cand) {
                         return cand;
                     }
                     cur = d.parent().map(|p| p.to_path_buf());

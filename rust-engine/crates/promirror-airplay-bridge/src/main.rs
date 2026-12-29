@@ -10,6 +10,7 @@ mod abi;
 mod iat_hook;
 mod media_hooks;
 mod net_hooks;
+mod shairplay_host;
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use promirror_ipc::control::SharedControlBlock;
 use promirror_ipc::protocol::*;
@@ -79,7 +80,7 @@ pub(crate) fn emit_stream_rot(stream_id: u32, rot: i32) {
     ));
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -95,7 +96,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn emit_event(json_line: &str) {
+pub(crate) fn emit_event(json_line: &str) {
     let lock = STDOUT_LOCK.get_or_init(|| Mutex::new(()));
     if let Ok(_g) = lock.lock() {
         let mut out = std::io::stdout().lock();
@@ -109,18 +110,32 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win3
     windows::Win32::Foundation::BOOL(1)
 }
 
-fn generate_guid_31() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let x = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let a = ((x >> 96) ^ x) as u32;
-    let b = ((x >> 64) ^ (x >> 16)) as u16;
-    let c = (((x >> 48) as u16) & 0x0FFF) | 0x4000;
-    let d = (((x >> 32) as u16) & 0x3FFF) | 0x8000;
-    let e = (x & 0x0000_FFFF_FFFF_FFFF) as u64;
+static AIRPLAY_UID: OnceLock<String> = OnceLock::new();
+
+/// Deterministic 31-char UUID derived from PC name + AirPlay display name.
+/// Keeping the same `deviceid` prefix across restarts guarantees iOS updates its
+/// existing AirPlay entry in-place instead of showing a ghost duplicate from mDNS cache.
+fn stable_airplay_uid(server_name: &str) -> &'static str {
+    AIRPLAY_UID.get_or_init(|| deterministic_guid_31(server_name))
+}
+
+fn deterministic_guid_31(server_name: &str) -> String {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    let seed = format!("ProMirror-AirPlay-v2:{host}:{server_name}");
+    // Two independent 64-bit FNV-1a hashes to fill 128 bits deterministically.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (i, &b) in seed.as_bytes().iter().enumerate() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(31));
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    let a = (h1 >> 32) as u32;
+    let b = ((h1 >> 16) & 0xFFFF) as u16;
+    let c = ((h1 as u16) & 0x0FFF) | 0x4000;
+    let d = (((h2 >> 48) as u16) & 0x3FFF) | 0x8000;
+    let e = h2 & 0x0000_FFFF_FFFF_FFFF;
     let full = format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}");
     full.chars().take(31).collect()
 }
@@ -136,16 +151,20 @@ fn resolve_native_dir(cli_dir: Option<String>) -> PathBuf {
     if let Some(d) = cli_dir {
         return PathBuf::from(d);
     }
+    let has_dll = |d: &PathBuf| {
+        d.join("libshairplay-1.dll").exists() || d.join("libairplay.dll").exists()
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join("libairplay.dll").exists() {
-                return dir.to_path_buf();
+            let dp = dir.to_path_buf();
+            if has_dll(&dp) {
+                return dp;
             }
-            let mut cur = Some(dir.to_path_buf());
+            let mut cur = Some(dp);
             for _ in 0..8 {
                 if let Some(d) = cur {
                     let cand = d.join("native-core");
-                    if cand.join("libairplay.dll").exists() {
+                    if has_dll(&cand) {
                         return cand;
                     }
                     cur = d.parent().map(|p| p.to_path_buf());
@@ -204,13 +223,11 @@ unsafe extern "C" fn on_airplay_connect_info(css: *mut ConnectStatusStruct, id: 
 }
 
 unsafe extern "C" fn on_airplay_window_pixel() -> WindowPixel {
-    match TARGET_PIXEL.load(Ordering::Relaxed) {
-        0 => WindowPixel::Type720p,
-        1 => WindowPixel::Type1080p,
-        2 => WindowPixel::TypeIphone6,
-        3 => WindowPixel::TypeIphone6Plus,
-        _ => WindowPixel::Type2k,
-    }
+    // Always select Type2k so libshairplay-1.dll uses its 60/90 FPS high-framerate bplist
+    // template; `net_hooks::hooked_send` patches the exact square resolution (720P/1080P/2K)
+    // in-place so ALL quality levels run at full 60 FPS in both portrait and landscape!
+    let _ = TARGET_PIXEL.load(Ordering::Relaxed);
+    WindowPixel::Type2k
 }
 
 unsafe extern "C" fn on_airplay_need_convert() -> i32 {
@@ -354,6 +371,9 @@ fn main() {
     let mut host_pid: u32 = 0;
     let mut enable_airplay = true;
     let mut enable_usb = true;
+    let mut legacy_airplay = std::env::var("PROMIRROR_LEGACY_AIRPLAY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -383,16 +403,19 @@ fn main() {
             }
             "--quality" => {
                 if let Some(v) = args.next() {
-                    let px = match v.to_ascii_lowercase().as_str() {
-                        "720p" | "0" => WindowPixel::Type720p,
-                        "1080p" | "1" => WindowPixel::Type1080p,
-                        _ => WindowPixel::Type2k,
+                    let q = match v.to_ascii_lowercase().as_str() {
+                        "720p" | "0" => 0,
+                        "1080p" | "1" => 1,
+                        "4k" | "5" => 5,
+                        _ => 4,
                     };
-                    TARGET_PIXEL.store(px as i32, Ordering::Relaxed);
+                    TARGET_PIXEL.store(q, Ordering::Relaxed);
+                    net_hooks::set_target_quality(q);
                 }
             }
             "--no-airplay" => enable_airplay = false,
             "--no-usb" => enable_usb = false,
+            "--legacy-airplay" => legacy_airplay = true,
             _ => {}
         }
     }
@@ -488,8 +511,10 @@ fn main() {
 
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
 
-        // --- 1. Load & hook libairplay.dll ---
+        // --- 1. AirPlay Server: Pure-Rust direct `libshairplay-1.dll` host (default) ---
+        // Zero `libairplay.dll` / `WXMedia.dll` / `libffmpeg.dll` / `d3dx9_43.dll` / `libcurl.dll`!
         let mut airplay_started = false;
+        let mut direct_host: Option<shairplay_host::DirectShairplayHost> = None;
         let mut fn_start_airplay: Option<FnStartAirplay> = None;
         let mut fn_stop_airplay: Option<FnStopAirplay> = None;
         let mut fn_disc_airplay: Option<FnDisconnectAirplay> = None;
@@ -499,57 +524,92 @@ fn main() {
         let mut fn_set_fixed: Option<FnSetVideoRenderFixed> = None;
 
         if enable_airplay {
-            let airplay_w = to_wide_null(&native_dir.join("libairplay.dll").to_string_lossy());
-            if let Ok(h_airplay) = LoadLibraryW(PCWSTR(airplay_w.as_ptr())) {
-                let h_shairplay = GetModuleHandleA(PCSTR(b"libshairplay-1.dll\0".as_ptr()))
-                    .ok()
-                    .or_else(|| {
-                        let w = to_wide_null(&native_dir.join("libshairplay-1.dll").to_string_lossy());
-                        LoadLibraryW(PCWSTR(w.as_ptr())).ok()
-                    });
-                let net_n = net_hooks::install_network_hooks(h_airplay, h_shairplay, native_dir.clone());
-                let med_n = media_hooks::install_wxmedia_hooks(h_airplay);
-                tracing::info!(net_n, med_n, "libairplay.dll IAT hooks installed");
-
-                fn_start_airplay = load_symbol(h_airplay, b"StartAirplay\0");
-                fn_stop_airplay = load_symbol(h_airplay, b"StopAirplay\0");
-                fn_disc_airplay = load_symbol(h_airplay, b"DisconnectAirplay\0");
-                fn_disc_mirror = load_symbol(h_airplay, b"DisconnectAirplayMirror\0");
-                fn_set_high_fps = load_symbol(h_airplay, b"SetDisplayHighFPS\0");
-                fn_set_refresh = load_symbol(h_airplay, b"WXAirplaySetRefreshTime\0");
-                fn_set_fixed = load_symbol(h_airplay, b"WXAirplaySetVideoRenderFixed\0");
-
-                if let Some(f) = load_symbol::<FnSetDisplayMode>(h_airplay, b"SetDisplayMode\0") {
-                    f(3);
-                }
-                if let Some(f) = fn_set_high_fps {
-                    f(1);
-                }
-                if let Some(f) = load_symbol::<FnSetH264DecodeHwMode>(h_airplay, b"SetH264DecodeHwMode\0") {
-                    f(0);
-                }
-                if let Some(f) = load_symbol::<FnSetShowJ420>(h_airplay, b"WXAirplaySetShowJ420\0") {
-                    f(0);
-                }
-
-                let start_res = start_airplay_server(
+            let use_direct = !legacy_airplay && native_dir.join("libshairplay-1.dll").is_file();
+            if use_direct {
+                let uid = stable_airplay_uid(&server_name);
+                match shairplay_host::DirectShairplayHost::start(
+                    &native_dir,
                     &server_name,
-                    port,
-                    fn_start_airplay,
-                    fn_stop_airplay,
-                    fn_set_high_fps,
-                    fn_set_refresh,
-                    fn_set_fixed,
-                );
-                airplay_started = start_res == 0;
-                emit_event(&format!(
-                    r#"{{"ev":"airplay_status","ok":{},"code":{},"name":"{}"}}"#,
-                    airplay_started,
-                    start_res,
-                    json_escape(&server_name)
-                ));
+                    port.clamp(1024, 65000) as u16,
+                    uid,
+                ) {
+                    Ok(host) => {
+                        airplay_started = true;
+                        direct_host = Some(host);
+                        emit_event(&format!(
+                            r#"{{"ev":"airplay_status","ok":true,"code":0,"name":"{}"}}"#,
+                            json_escape(&server_name)
+                        ));
+                    }
+                    Err(e) => {
+                        tracing::error!(%e, "DirectShairplayHost failed to start");
+                        emit_event(&format!(
+                            r#"{{"ev":"airplay_status","ok":false,"code":-11,"name":"{}"}}"#,
+                            json_escape(&server_name)
+                        ));
+                    }
+                }
             } else {
-                emit_event(r#"{"ev":"airplay_status","ok":false,"code":-10,"name":""}"#);
+                let airplay_w = to_wide_null(&native_dir.join("libairplay.dll").to_string_lossy());
+                if let Ok(h_airplay) = LoadLibraryW(PCWSTR(airplay_w.as_ptr())) {
+                    let h_shairplay = GetModuleHandleA(PCSTR(b"libshairplay-1.dll\0".as_ptr()))
+                        .ok()
+                        .or_else(|| {
+                            let w = to_wide_null(
+                                &native_dir.join("libshairplay-1.dll").to_string_lossy(),
+                            );
+                            LoadLibraryW(PCWSTR(w.as_ptr())).ok()
+                        });
+                    let net_n =
+                        net_hooks::install_network_hooks(h_airplay, h_shairplay, native_dir.clone());
+                    let med_n = media_hooks::install_wxmedia_hooks(h_airplay);
+                    tracing::info!(net_n, med_n, "legacy libairplay.dll IAT hooks installed");
+
+                    fn_start_airplay = load_symbol(h_airplay, b"StartAirplay\0");
+                    fn_stop_airplay = load_symbol(h_airplay, b"StopAirplay\0");
+                    fn_disc_airplay = load_symbol(h_airplay, b"DisconnectAirplay\0");
+                    fn_disc_mirror = load_symbol(h_airplay, b"DisconnectAirplayMirror\0");
+                    fn_set_high_fps = load_symbol(h_airplay, b"SetDisplayHighFPS\0");
+                    fn_set_refresh = load_symbol(h_airplay, b"WXAirplaySetRefreshTime\0");
+                    fn_set_fixed = load_symbol(h_airplay, b"WXAirplaySetVideoRenderFixed\0");
+
+                    if let Some(f) = load_symbol::<FnSetDisplayMode>(h_airplay, b"SetDisplayMode\0")
+                    {
+                        f(3);
+                    }
+                    if let Some(f) = fn_set_high_fps {
+                        f(1);
+                    }
+                    if let Some(f) =
+                        load_symbol::<FnSetH264DecodeHwMode>(h_airplay, b"SetH264DecodeHwMode\0")
+                    {
+                        f(0);
+                    }
+                    if let Some(f) =
+                        load_symbol::<FnSetShowJ420>(h_airplay, b"WXAirplaySetShowJ420\0")
+                    {
+                        f(0);
+                    }
+
+                    let start_res = start_airplay_server(
+                        &server_name,
+                        port,
+                        fn_start_airplay,
+                        fn_stop_airplay,
+                        fn_set_high_fps,
+                        fn_set_refresh,
+                        fn_set_fixed,
+                    );
+                    airplay_started = start_res == 0;
+                    emit_event(&format!(
+                        r#"{{"ev":"airplay_status","ok":{},"code":{},"name":"{}"}}"#,
+                        airplay_started,
+                        start_res,
+                        json_escape(&server_name)
+                    ));
+                } else {
+                    emit_event(r#"{"ev":"airplay_status","ok":false,"code":-10,"name":""}"#);
+                }
             }
         }
 
@@ -603,24 +663,28 @@ fn main() {
                         STOP_REQUESTED.store(true, Ordering::SeqCst);
                     }
                     BridgeCmd::DisconnectAirplay(target_id) => {
-                        let set = ACTIVE_AIRPLAY_IDS.get_or_init(|| Mutex::new(HashSet::new()));
-                        let to_drop: Vec<u64> = if let Ok(mut g) = set.lock() {
-                            if let Some(id) = target_id {
-                                g.remove(&id);
-                                vec![id]
-                            } else {
-                                g.drain().collect()
-                            }
+                        if let Some(ref host) = direct_host {
+                            host.disconnect(target_id);
                         } else {
-                            Vec::new()
-                        };
-                        for id in to_drop {
-                            if id != 0 {
-                                if let Some(f) = fn_disc_mirror {
-                                    f(id);
+                            let set = ACTIVE_AIRPLAY_IDS.get_or_init(|| Mutex::new(HashSet::new()));
+                            let to_drop: Vec<u64> = if let Ok(mut g) = set.lock() {
+                                if let Some(id) = target_id {
+                                    g.remove(&id);
+                                    vec![id]
+                                } else {
+                                    g.drain().collect()
                                 }
-                                if let Some(f) = fn_disc_airplay {
-                                    f(id);
+                            } else {
+                                Vec::new()
+                            };
+                            for id in to_drop {
+                                if id != 0 {
+                                    if let Some(f) = fn_disc_mirror {
+                                        f(id);
+                                    }
+                                    if let Some(f) = fn_disc_airplay {
+                                        f(id);
+                                    }
                                 }
                             }
                         }
@@ -630,6 +694,7 @@ fn main() {
                     }
                     BridgeCmd::SetQuality(q) => {
                         TARGET_PIXEL.store(q, Ordering::Relaxed);
+                        net_hooks::set_target_quality(q);
                     }
                     BridgeCmd::CheckUsbDriver => {
                         let drv_ok = AUS_DRIVER_FN.get().map(|f| f() == 1).unwrap_or(false);
@@ -654,25 +719,55 @@ fn main() {
                         if !new_name.is_empty() {
                             server_name = new_name;
                         }
-                        if let Some(stop) = fn_stop_airplay {
-                            stop();
+                        if direct_host.is_some() {
+                            if let Some(h) = direct_host.take() {
+                                h.shutdown();
+                            }
+                            let uid = deterministic_guid_31(&server_name);
+                            match shairplay_host::DirectShairplayHost::start(
+                                &native_dir,
+                                &server_name,
+                                port.clamp(1024, 65000) as u16,
+                                &uid,
+                            ) {
+                                Ok(h) => {
+                                    direct_host = Some(h);
+                                    airplay_started = true;
+                                    emit_event(&format!(
+                                        r#"{{"ev":"airplay_status","ok":true,"code":0,"name":"{}"}}"#,
+                                        json_escape(&server_name)
+                                    ));
+                                }
+                                Err(e) => {
+                                    tracing::error!(%e, "DirectShairplayHost restart failed");
+                                    airplay_started = false;
+                                    emit_event(&format!(
+                                        r#"{{"ev":"airplay_status","ok":false,"code":-11,"name":"{}"}}"#,
+                                        json_escape(&server_name)
+                                    ));
+                                }
+                            }
+                        } else {
+                            if let Some(stop) = fn_stop_airplay {
+                                stop();
+                            }
+                            let r = start_airplay_server(
+                                &server_name,
+                                port,
+                                fn_start_airplay,
+                                fn_stop_airplay,
+                                fn_set_high_fps,
+                                fn_set_refresh,
+                                fn_set_fixed,
+                            );
+                            airplay_started = r == 0;
+                            emit_event(&format!(
+                                r#"{{"ev":"airplay_status","ok":{},"code":{},"name":"{}"}}"#,
+                                airplay_started,
+                                r,
+                                json_escape(&server_name)
+                            ));
                         }
-                        let r = start_airplay_server(
-                            &server_name,
-                            port,
-                            fn_start_airplay,
-                            fn_stop_airplay,
-                            fn_set_high_fps,
-                            fn_set_refresh,
-                            fn_set_fixed,
-                        );
-                        airplay_started = r == 0;
-                        emit_event(&format!(
-                            r#"{{"ev":"airplay_status","ok":{},"code":{},"name":"{}"}}"#,
-                            airplay_started,
-                            r,
-                            json_escape(&server_name)
-                        ));
                     }
                 }
             }
@@ -695,7 +790,9 @@ fn main() {
         if let Some(destroy) = fn_aus_destroy {
             let _ = destroy();
         }
-        if airplay_started {
+        if let Some(h) = direct_host.take() {
+            h.shutdown();
+        } else if airplay_started {
             if let Some(stop) = fn_stop_airplay {
                 stop();
             }
@@ -756,7 +853,7 @@ unsafe fn start_airplay_server(
         return -1;
     };
     let log_path = std::env::temp_dir().join("ProMirrorRust.AirPlayBridge.log");
-    let uid = generate_guid_31();
+    let uid = stable_airplay_uid(server_name);
     let mut mgr: AirplayManagerStruct = std::mem::zeroed();
     copy_wide_str(&mut mgr.m_arc_app_name, server_name);
     copy_wide_str(&mut mgr.m_arc_log_name, &log_path.to_string_lossy());

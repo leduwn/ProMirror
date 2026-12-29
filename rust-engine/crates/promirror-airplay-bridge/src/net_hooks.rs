@@ -3,6 +3,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, OsString};
 use std::net::Ipv4Addr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{PCSTR, PCWSTR};
@@ -12,9 +13,24 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
-    setsockopt, WSAGetLastError, WSASetLastError, AF_INET, IPPROTO_TCP, SOCKADDR_IN, SOCKET,
-    SOL_SOCKET, SO_RCVBUF, SO_REUSEADDR, TCP_NODELAY,
+    setsockopt, WSAGetLastError, WSASetLastError, AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR,
+    SOCKADDR_IN, SOCKET, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, TCP_NODELAY,
 };
+
+#[link(name = "ws2_32")]
+extern "system" {
+    fn WSAIoctl(
+        s: SOCKET,
+        dw_io_control_code: u32,
+        lpv_in_buffer: *const c_void,
+        cb_in_buffer: u32,
+        lpv_out_buffer: *mut c_void,
+        cb_out_buffer: u32,
+        lpcb_bytes_returned: *mut u32,
+        lp_overlapped: *mut c_void,
+        lp_completion_routine: *const c_void,
+    ) -> c_int;
+}
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling, SetPriorityClass,
@@ -24,16 +40,30 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::iat_hook::{
-    patch_iat_if_matches, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W, RVA_IAT_SEND_ARP,
-    RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
+    patch_iat_if_matches, RVA_IAT_ACCEPT, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W,
+    RVA_IAT_SEND, RVA_IAT_SEND_ARP, RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_ACCEPT,
+    RVA_SHAIRPLAY_IAT_SEND, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
 };
 
 const AIRPLAY_SO_RCVBUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB for jitter-free 2K 60fps AirPlay bursts
+/// `_WSAIOW(IOC_VENDOR, 23)` — disables Windows' 40-200ms TCP Delayed ACK on unidirectional AirPlay video.
+const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+/// `_WSAIOW(IOC_VENDOR, 4)` — fast TCP keepalive to detect dropped Wi-Fi sessions in ~8s.
+const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+
+#[repr(C)]
+struct TcpKeepalive {
+    onoff: u32,
+    keepalivetime_ms: u32,
+    keepaliveinterval_ms: u32,
+}
 
 type FnLoadLibraryExW = unsafe extern "system" fn(PCWSTR, HANDLE, u32) -> HMODULE;
 type FnGethostbyname = unsafe extern "system" fn(*const c_char) -> *mut Hostent;
 type FnSendArp = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
 type FnSetsockopt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
+type FnAccept = unsafe extern "system" fn(SOCKET, *mut SOCKADDR, *mut c_int) -> SOCKET;
+type FnSend = unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int) -> c_int;
 
 #[repr(C)]
 struct Hostent {
@@ -49,6 +79,25 @@ static ORIG_LOAD_LIBRARY_EX_W: OnceLock<FnLoadLibraryExW> = OnceLock::new();
 static ORIG_GETHOSTBYNAME: OnceLock<FnGethostbyname> = OnceLock::new();
 static ORIG_SEND_ARP: OnceLock<FnSendArp> = OnceLock::new();
 static ORIG_SETSOCKOPT: OnceLock<FnSetsockopt> = OnceLock::new();
+static ORIG_ACCEPT: OnceLock<FnAccept> = OnceLock::new();
+static ORIG_SEND: OnceLock<FnSend> = OnceLock::new();
+
+/// Target square virtual display size (`W x H`) advertised in AirPlay `GET /info`.
+/// Using a square box (`2560x2560`, `1920x1920`, `1280x1280`) gives iOS full native sharpness
+/// in BOTH portrait AND landscape at 60 FPS (fixing `libshairplay-1.dll`'s cramped 648x1400 portrait).
+static TARGET_DISPLAY_W: AtomicU16 = AtomicU16::new(2560);
+static TARGET_DISPLAY_H: AtomicU16 = AtomicU16::new(2560);
+
+pub fn set_target_quality(quality: i32) {
+    let (w, h) = match quality {
+        0 => (1280u16, 1280u16), // 720P @ 60 FPS (iPhone & iPad portrait/landscape)
+        1 => (1920u16, 1920u16), // 1080P @ 60 FPS (iPhone 1920x888 / 888x1920, iPad 1920x1440 / 1440x1920)
+        5 => (3840u16, 3840u16), // 4K / Native Retina @ 60 FPS (iPad Pro 13" 2752x2064, iPhone 16/17 PM 1320x2868)
+        _ => (2560u16, 2560u16), // 2K @ 60 FPS (iPhone 2560x1184 / 1184x2560, iPad 2560x1920 / 1920x2560)
+    };
+    TARGET_DISPLAY_W.store(w, Ordering::Relaxed);
+    TARGET_DISPLAY_H.store(h, Ordering::Relaxed);
+}
 
 pub fn preserve_timer_and_boost_priority() {
     unsafe {
@@ -87,6 +136,52 @@ pub fn preserve_timer_and_boost_priority() {
             }
         }
     }
+}
+
+pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE) -> usize {
+    let mut applied = 0usize;
+    if let Ok(ws2) = LoadLibraryA(PCSTR(b"ws2_32.dll\0".as_ptr())) {
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"setsockopt\0".as_ptr())) {
+            let f: FnSetsockopt = std::mem::transmute(p);
+            let _ = ORIG_SETSOCKOPT.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_SETSOCKOPT,
+                p as *const c_void,
+                hooked_setsockopt as *const c_void,
+                "libshairplay!setsockopt",
+            ) {
+                applied += 1;
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"accept\0".as_ptr())) {
+            let f: FnAccept = std::mem::transmute(p);
+            let _ = ORIG_ACCEPT.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_ACCEPT,
+                p as *const c_void,
+                hooked_accept as *const c_void,
+                "libshairplay!accept",
+            ) {
+                applied += 1;
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"send\0".as_ptr())) {
+            let f: FnSend = std::mem::transmute(p);
+            let _ = ORIG_SEND.set(f);
+            if patch_iat_if_matches(
+                h_shairplay,
+                RVA_SHAIRPLAY_IAT_SEND,
+                p as *const c_void,
+                hooked_send as *const c_void,
+                "libshairplay!send",
+            ) {
+                applied += 1;
+            }
+        }
+    }
+    applied
 }
 
 pub unsafe fn install_network_hooks(
@@ -153,6 +248,54 @@ pub unsafe fn install_network_hooks(
                 }
             }
         }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"accept\0".as_ptr())) {
+            let f: FnAccept = std::mem::transmute(p);
+            let _ = ORIG_ACCEPT.set(f);
+            if patch_iat_if_matches(
+                h_airplay,
+                RVA_IAT_ACCEPT,
+                p as *const c_void,
+                hooked_accept as *const c_void,
+                "libairplay!accept",
+            ) {
+                applied += 1;
+            }
+            if let Some(h_sh) = h_shairplay {
+                if patch_iat_if_matches(
+                    h_sh,
+                    RVA_SHAIRPLAY_IAT_ACCEPT,
+                    p as *const c_void,
+                    hooked_accept as *const c_void,
+                    "libshairplay!accept",
+                ) {
+                    applied += 1;
+                }
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"send\0".as_ptr())) {
+            let f: FnSend = std::mem::transmute(p);
+            let _ = ORIG_SEND.set(f);
+            if patch_iat_if_matches(
+                h_airplay,
+                RVA_IAT_SEND,
+                p as *const c_void,
+                hooked_send as *const c_void,
+                "libairplay!send",
+            ) {
+                applied += 1;
+            }
+            if let Some(h_sh) = h_shairplay {
+                if patch_iat_if_matches(
+                    h_sh,
+                    RVA_SHAIRPLAY_IAT_SEND,
+                    p as *const c_void,
+                    hooked_send as *const c_void,
+                    "libshairplay!send",
+                ) {
+                    applied += 1;
+                }
+            }
+        }
     }
 
     // 3. SendARP
@@ -210,7 +353,7 @@ unsafe extern "system" fn hooked_load_library_ex_w(
     res
 }
 
-fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
+pub(crate) fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
     let mut out = Vec::new();
     let mut buf_len = 16 * 1024u32;
     let mut buf = vec![0u8; buf_len as usize];
@@ -355,6 +498,101 @@ unsafe extern "system" fn hooked_send_arp(
     ret
 }
 
+pub(crate) unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
+    let saved = WSAGetLastError();
+    let rcv_buf = AIRPLAY_SO_RCVBUF_BYTES.to_ne_bytes();
+    let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
+    let nodelay = 1i32.to_ne_bytes();
+    let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
+    if accepted_client {
+        let keepalive = 1i32.to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, Some(&keepalive));
+        let mut ka = TcpKeepalive {
+            onoff: 1,
+            keepalivetime_ms: 3000,
+            keepaliveinterval_ms: 1000,
+        };
+        let mut returned = 0u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_KEEPALIVE_VALS,
+            &mut ka as *mut TcpKeepalive as *const c_void,
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        // Acknowledge every AirPlay video TCP segment immediately (kills 40-200ms Delayed ACK spikes).
+        let mut ack_freq = 1u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_TCP_SET_ACK_FREQUENCY,
+            &mut ack_freq as *mut u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+    WSASetLastError(saved.0);
+}
+
+unsafe extern "system" fn hooked_accept(
+    s: SOCKET,
+    addr: *mut SOCKADDR,
+    addrlen: *mut c_int,
+) -> SOCKET {
+    let orig = match ORIG_ACCEPT.get() {
+        Some(f) => *f,
+        None => return INVALID_SOCKET,
+    };
+    let client = orig(s, addr, addrlen);
+    if client != INVALID_SOCKET {
+        tune_airplay_socket(client, true);
+    }
+    client
+}
+
+/// Exact 19-byte signature inside `libshairplay-1.dll`'s 2K/90fps `GET /info` bplist00:
+/// `Vheight\x11\x05\x78` (1400) followed immediately by `Uwidth\x11\x0a\x00` (2560).
+/// Both `height`/`heightPixels` and `width`/`widthPixels` reference these single deduplicated
+/// 2-byte big-endian integers, so patching those 4 bytes in-place keeps byte length & Content-Length
+/// 100% identical while giving crisp square 720P/1080P/2K @ 60 FPS in both portrait & landscape!
+const BPLIST_DISPLAY_SIG: &[u8; 19] = b"Vheight\x11\x05\x78Uwidth\x11\x0a\x00";
+
+unsafe extern "system" fn hooked_send(
+    s: SOCKET,
+    buf: *const u8,
+    len: c_int,
+    flags: c_int,
+) -> c_int {
+    let orig = match ORIG_SEND.get() {
+        Some(f) => *f,
+        None => return -1,
+    };
+    if !buf.is_null() && len >= 600 && len <= 4096 {
+        let slice = std::slice::from_raw_parts(buf, len as usize);
+        if let Some(pos) = slice
+            .windows(BPLIST_DISPLAY_SIG.len())
+            .position(|w| w == BPLIST_DISPLAY_SIG)
+        {
+            let tw = TARGET_DISPLAY_W.load(Ordering::Relaxed);
+            let th = TARGET_DISPLAY_H.load(Ordering::Relaxed);
+            let mut patched = slice.to_vec();
+            patched[pos + 8] = (th >> 8) as u8;
+            patched[pos + 9] = (th & 0xFF) as u8;
+            patched[pos + 17] = (tw >> 8) as u8;
+            patched[pos + 18] = (tw & 0xFF) as u8;
+            return orig(s, patched.as_ptr(), len, flags);
+        }
+    }
+    orig(s, buf, len, flags)
+}
+
 unsafe extern "system" fn hooked_setsockopt(
     s: SOCKET,
     level: c_int,
@@ -368,12 +606,7 @@ unsafe extern "system" fn hooked_setsockopt(
     };
     let ret = orig(s, level, optname, optval, optlen);
     if ret == 0 && level == SOL_SOCKET && optname == SO_REUSEADDR {
-        let saved = WSAGetLastError();
-        let rcv_buf = AIRPLAY_SO_RCVBUF_BYTES.to_ne_bytes();
-        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
-        let nodelay = 1i32.to_ne_bytes();
-        let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
-        WSASetLastError(saved.0);
+        tune_airplay_socket(s, false);
     }
     ret
 }

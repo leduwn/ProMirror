@@ -1,13 +1,17 @@
 // Universal NV12 (R8_UNORM + R8G8_UNORM) -> BGRA8 BT.709 Pixel & Vertex Shader
-// Uses Fast 5-Tap Catmull-Rom Bicubic luma reconstruction + subtle Contrast Adaptive Sharpening (CAS)
-// for razor-sharp UI text and gameplay on both iGPU (Intel/AMD) and discrete GPU (GTX/RTX).
+// Scale-adaptive filtering for uniform razor-sharp text & gameplay at every window size:
+// - Downscaling (> 1.03x): 4-tap Rotated-Grid Super-Sampling (RGSS) across exact screen-space
+//   pixel footprint (ddx/ddy) on both Y and UV -> eliminates aliasing & uneven text thickness.
+// - 1:1 Native (0.97..1.03x): exact 1:1 tap with zero blur or ringing.
+// - Upscaling (< 0.97x): 5-tap Catmull-Rom Bicubic reconstruction.
+// - Screen-space clamped CAS sharpening (never rings or breaks thin fonts).
 
 cbuffer Params : register(b0) {
     float2 uv_scale;     // aperture crop ratio: (visible_w / tex_w, visible_h / tex_h)
     int    rotation;     // 0=0deg, 1=90cw, 2=180, 3=270cw
-    int    full_range;   // 0=Limited (16..235), 1=Full (0..255 iPhone AirPlay native)
+    int    full_range;   // 0=Limited (16..235), 1=Full (0..255 iPhone native)
     float2 dst_scale;    // aspect-ratio fit scale in NDC (<= 1.0)
-    float2 tex_size;     // (tex_w, tex_h) in pixels for sharp Catmull-Rom texel steps
+    float2 tex_size;     // (tex_w, tex_h) in pixels for exact texel steps
     float  brightness;   // signed offset (-0.5..+0.5, 0 = default, +0.04 = PUBG)
     float  contrast;     // scale (0.5..1.5, 1.0 = default, 1.08 = PUBG)
     float  saturation;   // scale (0.0..2.0, 1.0 = default, 1.17 = PUBG)
@@ -56,8 +60,7 @@ Texture2D<float>  texY  : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState      sampLinear : register(s0);
 
-// Fast 5-tap Catmull-Rom Bicubic filter leveraging hardware bilinear taps.
-// Gives dramatically sharper edges & text than plain bilinear with negligible GPU cost (<0.05 ms).
+// Fast 5-tap Catmull-Rom Bicubic filter (used ONLY when upscaling < 0.97x).
 float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
     float2 inv_size = 1.0 / max(size, float2(1.0, 1.0));
     float2 sample_pos = uv * size;
@@ -76,11 +79,11 @@ float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
     float2 tc3 = clamp((tc1 + 2.0) * inv_size, float2(0.0, 0.0), max_uv);
     float2 tc12 = clamp((tc1 + w2 / max(w12, float2(0.0001, 0.0001))) * inv_size, float2(0.0, 0.0), max_uv);
 
-    float s0 = texY.Sample(sampLinear, float2(tc12.x, tc0.y));
-    float s1 = texY.Sample(sampLinear, float2(tc0.x,  tc12.y));
-    float s2 = texY.Sample(sampLinear, float2(tc12.x, tc12.y));
-    float s3 = texY.Sample(sampLinear, float2(tc3.x,  tc12.y));
-    float s4 = texY.Sample(sampLinear, float2(tc12.x, tc3.y));
+    float s0 = texY.SampleLevel(sampLinear, float2(tc12.x, tc0.y), 0.0);
+    float s1 = texY.SampleLevel(sampLinear, float2(tc0.x,  tc12.y), 0.0);
+    float s2 = texY.SampleLevel(sampLinear, float2(tc12.x, tc12.y), 0.0);
+    float s3 = texY.SampleLevel(sampLinear, float2(tc3.x,  tc12.y), 0.0);
+    float s4 = texY.SampleLevel(sampLinear, float2(tc12.x, tc3.y), 0.0);
 
     float cw0 = w12.x * w0.y;
     float cw1 = w0.x  * w12.y;
@@ -89,30 +92,87 @@ float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
     float cw4 = w12.x * w3.y;
 
     float total_w = cw0 + cw1 + cw2 + cw3 + cw4;
-    float y_bicubic = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+    return (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+}
 
-    // Subtle luma micro-sharpening (clamped to neighbor min/max to prevent ringing halos).
-    if (sharpness > 0.001) {
-        float y_min = min(min(s0, s1), min(min(s3, s4), s2));
-        float y_max = max(max(s0, s1), max(max(s3, s4), s2));
-        float y_avg = 0.25 * (s0 + s1 + s3 + s4);
-        float y_sharp = y_bicubic + (y_bicubic - y_avg) * sharpness;
-        return clamp(y_sharp, y_min, y_max);
-    }
-    return y_bicubic;
+// 4-tap Rotated-Grid Super-Sampling (RGSS) area downscaler covering the exact
+// destination pixel footprint (du, dv) -> uniform text strokes and zero shimmer!
+float sample_y_rgss(float2 uv, float2 du, float2 dv, float2 max_uv) {
+    float2 p0 = clamp(uv + du *  0.375 + dv *  0.125, float2(0.0, 0.0), max_uv);
+    float2 p1 = clamp(uv + du * -0.125 + dv *  0.375, float2(0.0, 0.0), max_uv);
+    float2 p2 = clamp(uv + du * -0.375 + dv * -0.125, float2(0.0, 0.0), max_uv);
+    float2 p3 = clamp(uv + du *  0.125 + dv * -0.375, float2(0.0, 0.0), max_uv);
+    return 0.25 * (
+        texY.SampleLevel(sampLinear, p0, 0.0) +
+        texY.SampleLevel(sampLinear, p1, 0.0) +
+        texY.SampleLevel(sampLinear, p2, 0.0) +
+        texY.SampleLevel(sampLinear, p3, 0.0)
+    );
+}
+
+float2 sample_uv_rgss(float2 uv, float2 du, float2 dv, float2 max_uv) {
+    float2 p0 = clamp(uv + du *  0.375 + dv *  0.125, float2(0.0, 0.0), max_uv);
+    float2 p1 = clamp(uv + du * -0.125 + dv *  0.375, float2(0.0, 0.0), max_uv);
+    float2 p2 = clamp(uv + du * -0.375 + dv * -0.125, float2(0.0, 0.0), max_uv);
+    float2 p3 = clamp(uv + du *  0.125 + dv * -0.375, float2(0.0, 0.0), max_uv);
+    return 0.25 * (
+        texUV.SampleLevel(sampLinear, p0, 0.0) +
+        texUV.SampleLevel(sampLinear, p1, 0.0) +
+        texUV.SampleLevel(sampLinear, p2, 0.0) +
+        texUV.SampleLevel(sampLinear, p3, 0.0)
+    );
 }
 
 float4 ps_main(VsOut i) : SV_Target {
     float2 inv_size = 1.0 / max(tex_size, float2(1.0, 1.0));
-    float2 max_uv = max(uv_scale - 0.5 * inv_size, float2(0.0, 0.0));
-    float2 clamped_uv = min(i.uv, max_uv);
+    float2 max_uv_y = max(uv_scale - 0.5 * inv_size, float2(0.0, 0.0));
+    // NV12 chroma plane is half resolution -> inset by 1 full luma texel to prevent padding bleed.
+    float2 max_uv_c = max(uv_scale - inv_size, float2(0.0, 0.0));
 
-    float  y  = sample_y_catmull_rom(clamped_uv, tex_size, max_uv);
-    float2 uv = texUV.Sample(sampLinear, clamped_uv);
+    float2 du = ddx(i.uv);
+    float2 dv = ddy(i.uv);
+    float2 footprint = (abs(du) + abs(dv)) * tex_size;
+    float  scale = max(footprint.x, footprint.y);
+
+    float2 clamped_y = clamp(i.uv, float2(0.0, 0.0), max_uv_y);
+    float2 clamped_c = clamp(i.uv, float2(0.0, 0.0), max_uv_c);
+
+    float  y;
+    float2 uv;
+
+    if (scale > 1.03) {
+        // Downscaling (e.g. 1920x888 -> 1557x720): RGSS area integration on both Y and UV.
+        y  = sample_y_rgss(clamped_y, du, dv, max_uv_y);
+        uv = sample_uv_rgss(clamped_c, du, dv, max_uv_c);
+    } else if (scale < 0.97) {
+        // Upscaling (e.g. 1080p -> 2K/4K monitor): sharp 5-tap Catmull-Rom bicubic luma.
+        y  = sample_y_catmull_rom(clamped_y, tex_size, max_uv_y);
+        uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
+    } else {
+        // Native 1:1 pixel mapping: exact direct sample with zero resampling distortion.
+        y  = texY.SampleLevel(sampLinear, clamped_y, 0.0);
+        uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
+    }
+
+    // Gentle screen-space Contrast Adaptive Sharpening (uses screen-space du/dv so downscaled
+    // text never aliases or breaks unevenly, and strictly clamped to local neighbor bounds).
+    if (sharpness > 0.001) {
+        float2 step_u = (scale > 1.03) ? du : float2(inv_size.x, 0.0);
+        float2 step_v = (scale > 1.03) ? dv : float2(0.0, inv_size.y);
+        float n0 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_v, float2(0.0, 0.0), max_uv_y), 0.0);
+        float n1 = texY.SampleLevel(sampLinear, clamp(clamped_y + step_v, float2(0.0, 0.0), max_uv_y), 0.0);
+        float n2 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_u, float2(0.0, 0.0), max_uv_y), 0.0);
+        float n3 = texY.SampleLevel(sampLinear, clamp(clamped_y + step_u, float2(0.0, 0.0), max_uv_y), 0.0);
+        float y_min = min(min(n0, n1), min(min(n2, n3), y));
+        float y_max = max(max(n0, n1), max(max(n2, n3), y));
+        float y_avg = 0.25 * (n0 + n1 + n2 + n3);
+        float strength = (scale > 1.03) ? (sharpness * 0.45) : sharpness;
+        y = clamp(y + (y - y_avg) * strength, y_min, y_max);
+    }
 
     float Y, Cb, Cr;
     if (full_range != 0) {
-        // ITU-R BT.709 Full Range [0..1] (iPhone AirPlay native VUI full_range=1)
+        // ITU-R BT.709 Full Range [0..1] (iPhone native VUI full_range=1)
         Y  = y;
         Cb = uv.x - 0.5;
         Cr = uv.y - 0.5;

@@ -11,6 +11,9 @@ use promirror_ipc::sps::{
 use windows::core::PCSTR;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+};
 
 use crate::iat_hook::{
     patch_iat_if_matches, RVA_IAT_AUS_WX_AIRPLAY_PUSH, RVA_IAT_AUS_WX_DEVICE_INIT_MIRROR,
@@ -43,9 +46,111 @@ pub fn set_audio_focus(id: u32) {
     ACTIVE_AUDIO_ID.store(id, Ordering::Relaxed);
 }
 
+pub(crate) fn alloc_stream_id() -> u32 {
+    NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn alloc_audio_id() -> u32 {
+    let id = NEXT_AUDIO_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = ACTIVE_AUDIO_ID.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed);
+    id
+}
+
+pub(crate) fn release_audio_id(audio_id: u32) {
+    let _ = ACTIVE_AUDIO_ID.compare_exchange(audio_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
+pub(crate) fn audio_focus_allows(audio_id: u32) -> bool {
+    let active = ACTIVE_AUDIO_ID.load(Ordering::Relaxed);
+    active == 0 || active == audio_id
+}
+
+pub(crate) unsafe fn boost_media_thread_pub(high: bool) {
+    boost_media_thread(high);
+}
+
+pub(crate) fn push_video_reset(stream_id: u32) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_STREAM_RESET,
+            _reserved: stream_id,
+            capture_qpc: qpc_now(),
+            ..Default::default()
+        };
+        if let Ok(v) = ipc.video.lock() {
+            let _ = v.try_push(hdr, &[]);
+        }
+    }
+}
+
+pub(crate) fn push_video_extradata(stream_id: u32, w: u32, h: u32, pts_us: i64, annexb: &[u8]) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_H264_EXTRADATA,
+            flags: 0,
+            payload_len: annexb.len() as u32,
+            width_or_rate: w,
+            height_or_ch: h,
+            _reserved: stream_id,
+            pts_us,
+            capture_qpc: qpc_now(),
+        };
+        if let Ok(v) = ipc.video.lock() {
+            let _ = v.try_push(hdr, annexb);
+        }
+    }
+}
+
+pub(crate) fn push_video_au(
+    stream_id: u32,
+    w: u32,
+    h: u32,
+    flags: u32,
+    pts_us: i64,
+    capture_qpc: i64,
+    prefix: &[u8],
+    body: &[u8],
+) -> bool {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_H264_AU,
+            flags,
+            payload_len: 0,
+            width_or_rate: w,
+            height_or_ch: h,
+            _reserved: stream_id,
+            pts_us,
+            capture_qpc,
+        };
+        if let Ok(v) = ipc.video.lock() {
+            return matches!(v.try_push_prefixed(hdr, prefix, body), Ok(true));
+        }
+    }
+    false
+}
+
+pub(crate) fn push_audio_pcm(audio_id: u32, sample_rate: u32, channels: u32, pcm: &[u8]) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_PCM_AUDIO,
+            flags: 0,
+            payload_len: pcm.len() as u32,
+            width_or_rate: sample_rate,
+            height_or_ch: channels,
+            _reserved: audio_id,
+            pts_us: 0,
+            capture_qpc: qpc_now(),
+        };
+        if let Ok(a) = ipc.audio.lock() {
+            let _ = a.try_push(hdr, pcm);
+        }
+    }
+}
+
 struct ShimDecoder {
     stream_id: u32,
     via_usb: bool,
+    thread_boosted: bool,
     last_rot: i32,
     width: i32,
     height: i32,
@@ -54,7 +159,6 @@ struct ShimDecoder {
     need_sps_pps: bool,
     discontinuity: bool,
     annexb_scratch: Vec<u8>,
-    au_scratch: Vec<u8>,
     /// Minimal pseudo-AVFrame buffer returned to `libwxaus.dll` from `WXH264DecGetFrame2`.
     fake_frame: Box<[u8; 0x80]>,
 }
@@ -63,6 +167,27 @@ struct ShimAudio {
     audio_id: u32,
     sample_rate: i32,
     channels: i32,
+    thread_boosted: bool,
+}
+
+/// Elevates the current `libairplay.dll` recv/decrypt thread priority and registers with
+/// Windows MMCSS (`Games` / `Pro Audio`) so Wi-Fi video/audio bursts are never preempted.
+unsafe fn boost_media_thread(high: bool) {
+    let prio = if high {
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    };
+    let _ = SetThreadPriority(GetCurrentThread(), prio);
+    if let Ok(avrt) = LoadLibraryA(PCSTR(b"avrt.dll\0".as_ptr())) {
+        if let Some(p) = GetProcAddress(avrt, PCSTR(b"AvSetMmThreadCharacteristicsA\0".as_ptr())) {
+            let f: unsafe extern "system" fn(*const u8, *mut u32) -> *mut c_void =
+                std::mem::transmute(p);
+            let mut task_idx = 0u32;
+            let task = if high { b"Games\0".as_ptr() } else { b"Pro Audio\0".as_ptr() };
+            let _ = f(task, &mut task_idx);
+        }
+    }
 }
 
 pub fn init_ipc(video: ShmRingProducer, audio: ShmRingProducer) {
@@ -242,6 +367,7 @@ unsafe fn shim_h264_create_inner(
     let mut dec = Box::new(ShimDecoder {
         stream_id,
         via_usb,
+        thread_boosted: false,
         last_rot: 0,
         width: 0,
         height: 0,
@@ -250,7 +376,6 @@ unsafe fn shim_h264_create_inner(
         need_sps_pps: true,
         discontinuity: false,
         annexb_scratch: Vec::with_capacity(256 * 1024),
-        au_scratch: Vec::with_capacity(256 * 1024),
         fake_frame: Box::new([0u8; 0x80]),
     });
 
@@ -352,6 +477,10 @@ unsafe extern "C" fn shim_h264_send_packet(
         return 0;
     }
     let dec = &mut *(h_dec as *mut ShimDecoder);
+    if !dec.thread_boosted {
+        dec.thread_boosted = true;
+        boost_media_thread(true);
+    }
     let slice = std::slice::from_raw_parts(data, len as usize);
 
     // CRITICAL (verified in libairplay.dll @ 0x1005613A):
@@ -511,21 +640,12 @@ unsafe extern "C" fn shim_h264_send_packet(
     // never drops standalone extradata or decodes with stale resolution after portrait<->landscape switch.
     let need_prefix =
         !dec.sps_pps_annexb.is_empty() && !has_inline_sps && ((flags & PKT_FLAG_KEYFRAME) != 0 || dec.need_sps_pps);
-    let payload_slice: &[u8] = if need_prefix {
-        dec.need_sps_pps = false;
-        dec.au_scratch.clear();
-        dec.au_scratch.reserve(dec.sps_pps_annexb.len() + body.len());
-        dec.au_scratch.extend_from_slice(&dec.sps_pps_annexb);
-        dec.au_scratch.extend_from_slice(body);
-        &dec.au_scratch
-    } else {
-        dec.need_sps_pps = false;
-        body
-    };
+    let prefix = if need_prefix { dec.sps_pps_annexb.as_slice() } else { &[] };
+    dec.need_sps_pps = false;
 
     if !LOGGED_FIRST_PACKET.swap(true, Ordering::Relaxed) {
         tracing::info!(
-            len = payload_slice.len(),
+            len = prefix.len() + body.len(),
             pts,
             w = dec.width,
             h = dec.height,
@@ -541,7 +661,7 @@ unsafe extern "C" fn shim_h264_send_packet(
         let hdr = PacketHeader {
             kind: KIND_H264_AU,
             flags,
-            payload_len: payload_slice.len() as u32,
+            payload_len: 0, // set by try_push_prefixed
             width_or_rate: dec.width.max(0) as u32,
             height_or_ch: dec.height.max(0) as u32,
             _reserved: dec.stream_id,
@@ -549,7 +669,7 @@ unsafe extern "C" fn shim_h264_send_packet(
             capture_qpc,
         };
         if let Ok(v) = ipc.video.lock() {
-            match v.try_push(hdr, payload_slice) {
+            match v.try_push_prefixed(hdr, prefix, body) {
                 Ok(true) if flags & PKT_FLAG_KEYFRAME != 0 => dec.discontinuity = false,
                 Ok(true) => {}
                 _ => {
@@ -626,6 +746,7 @@ unsafe extern "C" fn shim_sound_create(sample_rate: i32, channels: i32) -> *mut 
         audio_id,
         sample_rate,
         channels,
+        thread_boosted: false,
     });
     Box::into_raw(aud) as *mut c_void
 }
@@ -634,7 +755,11 @@ unsafe extern "C" fn shim_sound_write(h_player: *mut c_void, data: *const u8, le
     if h_player.is_null() || data.is_null() || len <= 0 {
         return;
     }
-    let aud = &*(h_player as *const ShimAudio);
+    let aud = &mut *(h_player as *mut ShimAudio);
+    if !aud.thread_boosted {
+        aud.thread_boosted = true;
+        boost_media_thread(false);
+    }
     let active = ACTIVE_AUDIO_ID.load(Ordering::Relaxed);
     if active != 0 && active != aud.audio_id {
         return;
