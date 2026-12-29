@@ -58,6 +58,134 @@ pub fn build_ntp_timing_response(req: &[u8], recv_ntp: u64, send_ntp: u64) -> Op
     Some(resp)
 }
 
+/// Builds an 8-byte AirPlay RTCP Retransmit Request (`0x80 0xD5`) asking the iPhone's
+/// RAOP control port to resend `count` audio RTP packets starting at `first_seq`.
+pub fn build_rtcp_retransmit_request(first_seq: u16, count: u16) -> [u8; 8] {
+    let seq = first_seq.to_be_bytes();
+    let cnt = count.max(1).to_be_bytes();
+    [0x80, 0xD5, 0x00, 0x01, seq[0], seq[1], cnt[0], cnt[1]]
+}
+
+/// Unwraps an AirPlay RTCP Retransmit Response (`0x80 0xD6`) arriving on the RAOP control port.
+/// Strips the 4-byte RTCP header and returns the embedded original RTP audio packet.
+pub fn parse_rtcp_retransmit_response(packet: &[u8]) -> Option<&[u8]> {
+    if packet.len() >= 16 && (packet[0] & 0xC0) == 0x80 && packet[1] == 0xD6 {
+        Some(&packet[4..])
+    } else {
+        None
+    }
+}
+
+/// Signed distance `(a - b)` in modular 16-bit RTP sequence space.
+#[inline]
+pub fn seq_diff(a: u16, b: u16) -> i16 {
+    a.wrapping_sub(b) as i16
+}
+
+/// Decrypted RTP audio frame held in [`RtpReorderBuffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedAudioPacket {
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub codec: AudioCodec,
+    pub payload: Vec<u8>,
+}
+
+/// Lightweight sliding-window UDP reorder buffer for Wi-Fi RAOP audio (handles `u16` wraparound,
+/// out-of-order packets, duplicate suppression, and missing-packet RTCP resend detection).
+pub struct RtpReorderBuffer {
+    next_seq: Option<u16>,
+    max_window: usize,
+    pending: Vec<OrderedAudioPacket>,
+}
+
+impl RtpReorderBuffer {
+    pub fn new(max_window: usize) -> Self {
+        let cap = max_window.clamp(2, 32);
+        Self {
+            next_seq: None,
+            max_window: cap,
+            pending: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.next_seq = None;
+        self.pending.clear();
+    }
+
+    /// Inserts one RTP audio packet and returns:
+    /// - `ready`: packets ready to emit strictly in sequence order,
+    /// - `missing`: optional `(first_missing_seq, count)` to request via RTCP `0x80 0xD5`.
+    pub fn push(
+        &mut self,
+        pkt: OrderedAudioPacket,
+    ) -> (Vec<OrderedAudioPacket>, Option<(u16, u16)>) {
+        let mut ready = Vec::new();
+
+        let Some(expected) = self.next_seq else {
+            self.next_seq = Some(pkt.sequence_number.wrapping_add(1));
+            ready.push(pkt);
+            return (ready, None);
+        };
+
+        let d = seq_diff(pkt.sequence_number, expected);
+        if d < 0 {
+            // Late duplicate or already-flushed old packet -> ignore cleanly.
+            return (ready, None);
+        }
+
+        if d == 0 {
+            ready.push(pkt);
+            let mut cur = expected.wrapping_add(1);
+            loop {
+                if let Some(pos) = self.pending.iter().position(|p| p.sequence_number == cur) {
+                    ready.push(self.pending.swap_remove(pos));
+                    cur = cur.wrapping_add(1);
+                } else {
+                    break;
+                }
+            }
+            self.next_seq = Some(cur);
+            return (ready, None);
+        }
+
+        // Huge jump (> 256 packets, e.g. audio pause/resume or FLUSH) -> resync immediately.
+        if d > 256 {
+            self.pending.clear();
+            self.next_seq = Some(pkt.sequence_number.wrapping_add(1));
+            ready.push(pkt);
+            return (ready, None);
+        }
+
+        // Out-of-order future packet: buffer if not already present.
+        if !self.pending.iter().any(|p| p.sequence_number == pkt.sequence_number) {
+            self.pending.push(pkt);
+        }
+
+        // Ask iPhone to retransmit missing gap `[expected .. earliest_buffered)`.
+        let gap = (d as u16).min(8);
+        let missing = Some((expected, gap));
+
+        // Never allow latency to grow beyond `max_window`: advance past unrecoverable loss.
+        if self.pending.len() >= self.max_window || d as usize >= self.max_window {
+            self.pending.sort_by_key(|p| seq_diff(p.sequence_number, expected));
+            if let Some(first) = self.pending.first() {
+                let mut cur = first.sequence_number;
+                let mut drained = Vec::new();
+                while let Some(pos) = self.pending.iter().position(|p| p.sequence_number == cur) {
+                    drained.push(self.pending.swap_remove(pos));
+                    cur = cur.wrapping_add(1);
+                }
+                ready.extend(drained);
+                self.next_seq = Some(cur);
+            }
+        }
+
+        (ready, missing)
+    }
+}
+
 /// Parses `volume: <dB>` from an AirPlay `SET_PARAMETER` text body (`text/parameters`).
 pub fn parse_set_parameter_volume(body: &[u8]) -> Option<f32> {
     let text = std::str::from_utf8(body).ok()?;
@@ -204,5 +332,41 @@ mod tests {
             parse_rtp_audio(&pkt, AudioCodec::Lpcm16Stereo),
             Err(RtpAudioError::UnalignedLpcm16)
         );
+    }
+
+    #[test]
+    fn reorder_buffer_handles_out_of_order_wraparound_and_rtcp_retransmit() {
+        let mut buf = RtpReorderBuffer::new(4);
+        let mk = |seq: u16| OrderedAudioPacket {
+            sequence_number: seq,
+            timestamp: seq as u32 * 480,
+            codec: AudioCodec::AacEld,
+            payload: vec![seq as u8],
+        };
+
+        // First packet at 65534 -> emitted immediately, next expected = 65535
+        let (r, m) = buf.push(mk(65534));
+        assert_eq!(r.len(), 1);
+        assert!(m.is_none());
+
+        // Packet 0 arrives before 65535 (wraparound!) -> buffered, requests resend of 65535
+        let (r, m) = buf.push(mk(0));
+        assert!(r.is_empty());
+        assert_eq!(m, Some((65535, 1)));
+
+        // RTCP 0xD5 request + 0xD6 response round-trip check
+        let req = build_rtcp_retransmit_request(65535, 1);
+        assert_eq!(&req[0..2], &[0x80, 0xD5]);
+        assert_eq!(u16::from_be_bytes([req[4], req[5]]), 65535);
+        let mut resp = vec![0x80, 0xD6, 0x00, 0x00];
+        resp.extend_from_slice(&[0x80, 0x60, 0xFF, 0xFF, 0, 0, 0, 1, 0, 0, 0, 2, 0xAA, 0xBB]);
+        let inner = parse_rtcp_retransmit_response(&resp).unwrap();
+        assert_eq!(inner.len(), 14);
+
+        // Retransmitted 65535 arrives -> emits 65535 AND 0 in strict order!
+        let (r, m) = buf.push(mk(65535));
+        assert!(m.is_none());
+        let seqs: Vec<u16> = r.into_iter().map(|p| p.sequence_number).collect();
+        assert_eq!(seqs, vec![65535, 0]);
     }
 }

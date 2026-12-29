@@ -14,6 +14,7 @@ mod bridge_client;
 mod config;
 mod decode_pool;
 mod egui_d3d11;
+mod native_airplay;
 mod native_usb;
 mod ui;
 
@@ -76,6 +77,7 @@ use crate::bridge_client::{
 use crate::config::AppConfig;
 use crate::decode_pool::{AppWakeEvent, VideoDecodePool};
 use crate::egui_d3d11::{EguiD3d11Renderer, VideoSurfaceTarget, VIDEO_TEXTURE_ID};
+use crate::native_airplay::NativeAirPlayHost;
 use crate::native_usb::NativeUsbHost;
 use crate::ui::{
     bezel_inner_ratios, compute_mirror_layout, configure_light_theme, render_ui, AppState,
@@ -783,12 +785,13 @@ struct ProMirrorApp {
     d3d: Option<D3d11Context>,
     decode_pool: Option<VideoDecodePool>,
 
-    // Shared IPC + Audio + 32-bit iOS AirPlay Bridge + Pure-Rust 64-bit Native USB Host
+    // Shared IPC + Audio + 32-bit iOS AirPlay Bridge + Pure-Rust 64-bit Native USB & AirPlay Hosts
     _ctrl_shm: Option<SharedControlBlock>,
     audio_ctrl: Arc<AudioControl>,
     audio_engine: Option<WasapiAudioEngine>,
     bridge: Option<BridgeClient>,
     native_usb: Option<NativeUsbHost>,
+    native_airplay: Option<NativeAirPlayHost>,
 
     // Pending device metadata (NO ghost black windows created before first real decoded frame!)
     pending_airplay: VecDeque<PendingAirplayMeta>,
@@ -826,6 +829,7 @@ impl ProMirrorApp {
             audio_engine: None,
             bridge: None,
             native_usb: None,
+            native_airplay: None,
             pending_airplay: VecDeque::new(),
             pending_usb: None,
             stream_via_usb: HashMap::new(),
@@ -894,15 +898,33 @@ impl ProMirrorApp {
             None
         };
 
-        // Spawn 32-bit headless iOS AirPlay bridge ONLY when AirPlay is enabled or legacy USB is requested.
-        // When AirPlay is disabled & Pure-Rust 64-bit USB is active, ZERO 32-bit bridge process is spawned!
-        let need_bridge = cfg.airplay_enabled || !use_native_usb;
+        let use_native_airplay =
+            cfg.airplay_enabled && std::env::var("PROMIRROR_NATIVE_AIRPLAY").as_deref() == Ok("1");
+        let prefer_pure_mdns = std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
+        let native_airplay = if use_native_airplay {
+            primary.state.bridge_ready = true;
+            Some(NativeAirPlayHost::start(
+                cfg.airplay_name.clone(),
+                cfg.airplay_resolution,
+                prefer_pure_mdns,
+                decode_pool.direct_spawner(),
+                self.audio_ctrl.clone(),
+                self.proxy.clone(),
+            ))
+        } else {
+            None
+        };
+
+        // Spawn 32-bit headless iOS AirPlay bridge ONLY when legacy AirPlay or legacy USB is needed.
+        // When Pure-Rust 64-bit USB + Pure-Rust AirPlay (or AirPlay disabled) are active,
+        // ZERO 32-bit bridge process is spawned!
+        let need_bridge = (cfg.airplay_enabled && !use_native_airplay) || !use_native_usb;
         let bridge = if need_bridge {
             let b = BridgeClient::spawn(
                 &self.session,
                 &cfg.airplay_name,
                 cfg.airplay_resolution,
-                cfg.airplay_enabled,
+                cfg.airplay_enabled && !use_native_airplay,
                 !use_native_usb,
                 self.proxy.clone(),
             )
@@ -924,6 +946,7 @@ impl ProMirrorApp {
         self.audio_engine = Some(audio_engine);
         self.bridge = bridge;
         self.native_usb = native_usb;
+        self.native_airplay = native_airplay;
 
         if want_vcam {
             self.set_vcam_enabled(true);
@@ -1163,6 +1186,11 @@ impl ProMirrorApp {
         }
         if let Some(usb) = self.native_usb.as_ref() {
             while let Ok(ev) = usb.events.try_recv() {
+                pending.push(ev);
+            }
+        }
+        if let Some(ap) = self.native_airplay.as_ref() {
+            while let Ok(ev) = ap.events.try_recv() {
                 pending.push(ev);
             }
         }
@@ -2219,7 +2247,27 @@ impl ProMirrorApp {
             }
         }
         if actions.airplay_restart_requested {
-            if self.native_usb.is_some() {
+            if self.native_airplay.is_some()
+                || std::env::var("PROMIRROR_NATIVE_AIRPLAY").as_deref() == Ok("1")
+            {
+                self.native_airplay = None;
+                if self.shared_config.airplay_enabled {
+                    if let Some(pool) = self.decode_pool.as_ref() {
+                        let prefer_pure_mdns =
+                            std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
+                        self.native_airplay = Some(NativeAirPlayHost::start(
+                            self.shared_config.airplay_name.clone(),
+                            self.shared_config.airplay_resolution,
+                            prefer_pure_mdns,
+                            pool.direct_spawner(),
+                            self.audio_ctrl.clone(),
+                            self.proxy.clone(),
+                        ));
+                    }
+                } else if let Some(primary) = self.slots.first_mut() {
+                    primary.state.airplay_ok = false;
+                }
+            } else if self.native_usb.is_some() {
                 // Pure-Rust USB owns wired connections, so the 32-bit bridge ONLY hosts AirPlay.
                 // Respawning the bridge process guarantees libairplay.dll's Bonjour sockets are
                 // 100% closed and flushed (libairplay's in-process StopAirplay leaks old mDNS

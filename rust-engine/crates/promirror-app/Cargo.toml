@@ -13,6 +13,7 @@ promirror-media = { path = "../promirror-media" }
 promirror-audio = { path = "../promirror-audio" }
 promirror-vcam = { path = "../promirror-vcam" }
 promirror-usb-ios = { path = "../promirror-usb-ios" }
+promirror-airplay = { path = "../promirror-airplay" }
 egui = "0.29"
 winit = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

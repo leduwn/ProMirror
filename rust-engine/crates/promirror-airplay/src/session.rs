@@ -27,8 +27,9 @@ use crate::plist_codec::{
     ServerInfoConfig,
 };
 use crate::rtp_audio::{
-    build_ntp_timing_response, now_ntp_timestamp, parse_rtp_audio, parse_set_parameter_volume,
-    AudioCodec,
+    build_ntp_timing_response, build_rtcp_retransmit_request, now_ntp_timestamp,
+    parse_rtcp_retransmit_response, parse_rtp_audio, parse_set_parameter_volume, AudioCodec,
+    OrderedAudioPacket, RtpReorderBuffer,
 };
 use crate::rtsp::{build_response, try_parse_request, ParseStatus};
 
@@ -392,16 +393,20 @@ impl SessionMediaState {
         session_id: u64,
         bind_ip: &str,
         codec: AudioCodec,
+        client_control_port: Option<u16>,
         cipher: Option<RaopAudioCipher>,
         tx: &mpsc::Sender<AirPlayEvent>,
         server_stop: &Arc<AtomicBool>,
     ) -> std::io::Result<(u16, u16)> {
         self.stop_audio_stream();
         let aud_sock = UdpSocket::bind(format!("{bind_ip}:0"))?;
-        aud_sock.set_read_timeout(Some(Duration::from_millis(80)))?;
+        aud_sock.set_read_timeout(Some(Duration::from_millis(20)))?;
         let data_port = aud_sock.local_addr()?.port();
 
         let ctrl_sock = UdpSocket::bind(format!("{bind_ip}:0")).ok();
+        if let Some(cs) = ctrl_sock.as_ref() {
+            let _ = cs.set_nonblocking(true);
+        }
         let ctrl_port = ctrl_sock
             .as_ref()
             .and_then(|s| s.local_addr().ok())
@@ -410,7 +415,7 @@ impl SessionMediaState {
 
         self.audio_port = data_port;
         self.audio_control_port = ctrl_port;
-        self._audio_control_sock = ctrl_sock;
+        self._audio_control_sock = None;
 
         let stop = Arc::new(AtomicBool::new(false));
         let s_bg = stop.clone();
@@ -418,7 +423,19 @@ impl SessionMediaState {
         let a_tx = tx.clone();
         let h = thread::Builder::new()
             .name(format!("promirror-airplay-aud-{session_id}"))
-            .spawn(move || raop_audio_worker(session_id, aud_sock, codec, cipher, a_tx, s_bg, srv_stop))
+            .spawn(move || {
+                raop_audio_worker(
+                    session_id,
+                    aud_sock,
+                    ctrl_sock,
+                    client_control_port,
+                    codec,
+                    cipher,
+                    a_tx,
+                    s_bg,
+                    srv_stop,
+                )
+            })
             .ok();
         self.audio_worker = Some(SubWorker { stop, handle: h });
         Ok((data_port, ctrl_port))
@@ -792,6 +809,7 @@ fn dispatch_request(
                     session_id,
                     bind_ip,
                     codec,
+                    aud.control_port,
                     audio_cipher,
                     tx,
                     server_stop,
@@ -952,6 +970,123 @@ fn ntp_timing_worker(
     }
 }
 
+#[cfg(windows)]
+fn tune_low_latency_tcp(stream: &TcpStream) {
+    use std::ffi::{c_int, c_void};
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_TCP, SOCKET, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, TCP_NODELAY,
+    };
+
+    const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
+    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+
+    #[repr(C)]
+    struct TcpKeepalive {
+        onoff: u32,
+        keepalivetime_ms: u32,
+        keepaliveinterval_ms: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: SOCKET,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+            lp_completion_routine: *const c_void,
+        ) -> c_int;
+    }
+
+    let s = SOCKET(stream.as_raw_socket() as usize);
+    unsafe {
+        let rcv_buf = (4i32 * 1024 * 1024).to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv_buf));
+        let nodelay = 1i32.to_ne_bytes();
+        let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
+        let keepalive = 1i32.to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, Some(&keepalive));
+        let mut ka = TcpKeepalive {
+            onoff: 1,
+            keepalivetime_ms: 3000,
+            keepaliveinterval_ms: 1000,
+        };
+        let mut ret = 0u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_KEEPALIVE_VALS,
+            &mut ka as *mut TcpKeepalive as *const c_void,
+            std::mem::size_of::<TcpKeepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut ret,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let mut ack_freq = 1u32;
+        let _ = WSAIoctl(
+            s,
+            SIO_TCP_SET_ACK_FREQUENCY,
+            &mut ack_freq as *mut u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut ret,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(windows)]
+fn tune_udp_rcvbuf(sock: &UdpSocket, bytes: i32) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF};
+    let s = SOCKET(sock.as_raw_socket() as usize);
+    unsafe {
+        let rcv = bytes.to_ne_bytes();
+        let _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, Some(&rcv));
+    }
+}
+
+#[cfg(windows)]
+fn boost_worker_thread(video: bool) {
+    use std::ffi::c_void;
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        let prio = if video {
+            THREAD_PRIORITY_HIGHEST
+        } else {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+        if let Ok(avrt) = LoadLibraryA(PCSTR(b"avrt.dll\0".as_ptr())) {
+            if let Some(p) =
+                GetProcAddress(avrt, PCSTR(b"AvSetMmThreadCharacteristicsA\0".as_ptr()))
+            {
+                let f: unsafe extern "system" fn(*const u8, *mut u32) -> *mut c_void =
+                    std::mem::transmute(p);
+                let mut idx = 0u32;
+                let task = if video {
+                    b"Games\0".as_ptr()
+                } else {
+                    b"Pro Audio\0".as_ptr()
+                };
+                let _ = f(task, &mut idx);
+            }
+        }
+    }
+}
+
 fn mirror_video_worker(
     session_id: u64,
     listener: TcpListener,
@@ -960,6 +1095,9 @@ fn mirror_video_worker(
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
+    #[cfg(windows)]
+    boost_worker_thread(true);
+
     let mut sock = loop {
         if stop.load(Ordering::Acquire) || server_stop.load(Ordering::Acquire) {
             return;
@@ -974,6 +1112,8 @@ fn mirror_video_worker(
     };
 
     let _ = sock.set_nodelay(true);
+    #[cfg(windows)]
+    tune_low_latency_tcp(&sock);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
 
     let mut demux = MirrorStreamDemuxer::new();
@@ -1037,29 +1177,78 @@ fn mirror_video_worker(
 fn raop_audio_worker(
     session_id: u64,
     sock: UdpSocket,
+    ctrl_sock: Option<UdpSocket>,
+    client_control_port: Option<u16>,
     expected_codec: AudioCodec,
     cipher: Option<RaopAudioCipher>,
     tx: mpsc::Sender<AirPlayEvent>,
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
+    #[cfg(windows)]
+    {
+        boost_worker_thread(false);
+        tune_udp_rcvbuf(&sock, 1024 * 1024);
+    }
+
+    let mut reorder = RtpReorderBuffer::new(6);
+    let mut peer_ctrl_addr: Option<SocketAddr> = None;
     let mut buf = [0u8; 4096];
+    let mut ctrl_buf = [0u8; 4096];
+
+    let ingest_rtp = |raw: &[u8],
+                      reorder: &mut RtpReorderBuffer,
+                      ctrl_sock: &Option<UdpSocket>,
+                      peer_ctrl: Option<SocketAddr>| {
+        if let Ok(parsed) = parse_rtp_audio(raw, expected_codec) {
+            let mut payload = parsed.payload.to_vec();
+            if let Some(c) = cipher.as_ref() {
+                c.decrypt_packet_in_place(&mut payload);
+            }
+            let (ready, missing) = reorder.push(OrderedAudioPacket {
+                sequence_number: parsed.header.sequence_number,
+                timestamp: parsed.header.timestamp,
+                codec: parsed.codec,
+                payload,
+            });
+            if let (Some((first_seq, count)), Some(cs), Some(dest)) = (missing, ctrl_sock, peer_ctrl)
+            {
+                let req = build_rtcp_retransmit_request(first_seq, count);
+                let _ = cs.send_to(&req, dest);
+            }
+            for pkt in ready {
+                let _ = tx.send(AirPlayEvent::AudioPacket {
+                    session_id,
+                    sequence_number: pkt.sequence_number,
+                    timestamp: pkt.timestamp,
+                    codec: pkt.codec,
+                    payload: pkt.payload,
+                });
+            }
+        }
+    };
+
     while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
-        match sock.recv(&mut buf) {
-            Ok(n) if n >= 12 => {
-                if let Ok(parsed) = parse_rtp_audio(&buf[..n], expected_codec) {
-                    let mut payload = parsed.payload.to_vec();
-                    if let Some(c) = cipher.as_ref() {
-                        c.decrypt_packet_in_place(&mut payload);
-                    }
-                    let _ = tx.send(AirPlayEvent::AudioPacket {
-                        session_id,
-                        sequence_number: parsed.header.sequence_number,
-                        timestamp: parsed.header.timestamp,
-                        codec: parsed.codec,
-                        payload,
-                    });
+        // First drain any retransmitted RTP packets arriving on the RAOP control port (`0x80 0xD6`).
+        if let Some(cs) = ctrl_sock.as_ref() {
+            while let Ok((cn, cpeer)) = cs.recv_from(&mut ctrl_buf) {
+                if peer_ctrl_addr.is_none() {
+                    peer_ctrl_addr = Some(cpeer);
                 }
+                if let Some(inner_rtp) = parse_rtcp_retransmit_response(&ctrl_buf[..cn]) {
+                    ingest_rtp(inner_rtp, &mut reorder, &ctrl_sock, peer_ctrl_addr);
+                }
+            }
+        }
+
+        match sock.recv_from(&mut buf) {
+            Ok((n, peer)) if n >= 12 => {
+                if peer_ctrl_addr.is_none() {
+                    if let Some(cp) = client_control_port {
+                        peer_ctrl_addr = Some(SocketAddr::new(peer.ip(), cp));
+                    }
+                }
+                ingest_rtp(&buf[..n], &mut reorder, &ctrl_sock, peer_ctrl_addr);
             }
             Ok(_) => {}
             Err(ref e)

@@ -9,6 +9,7 @@
 //! - `discovery`: DNS-SD TXT builders and dynamic 64-bit Apple Bonjour (`dnssd.dll`) advertiser.
 //! - `session`: Full TCP/UDP AirPlay RTSP control + Mirroring Video + RAOP Audio session engine.
 
+pub mod audio_decoder;
 pub mod crypto;
 pub mod discovery;
 pub mod mirror_framing;
