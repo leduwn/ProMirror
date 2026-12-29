@@ -322,6 +322,9 @@ unsafe fn wasapi_session_loop(
                     ring.clear();
                     resampler.reset();
                 }
+                // AirPlay Wi-Fi audio arrives over UDP with 25-35ms burst jitter; 42ms target
+                // keeps latency crisp while eliminating Wi-Fi underrun crackles.
+                resampler.set_target_fill_ms(42.0);
                 let ch = if hdr.height_or_ch >= 1 {
                     hdr.height_or_ch
                 } else {
@@ -346,6 +349,8 @@ unsafe fn wasapi_session_loop(
                 ring.clear();
                 resampler.reset();
             }
+            // Wired USB audio arrives smoothly paced; keep ultra-tight 24ms buffer.
+            resampler.set_target_fill_ms(24.0);
             let channels = if ch >= 1 { ch } else { 2 };
             ring.push_i16_bytes(&bytes, channels);
             control

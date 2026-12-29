@@ -113,6 +113,10 @@ impl AdaptiveResampler {
         self.smooth_drift = 1.0;
     }
 
+    pub fn set_target_fill_ms(&mut self, target_fill_ms: f64) {
+        self.target_fill_ms = target_fill_ms.clamp(12.0, 120.0);
+    }
+
     /// Generates `out_frames` stereo `f32` samples into `out` (length >= `out_frames`),
     /// scaling by `gain` (`0.0` when muted).
     pub fn process(

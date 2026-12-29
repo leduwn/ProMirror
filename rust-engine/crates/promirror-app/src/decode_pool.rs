@@ -401,26 +401,46 @@ impl VideoDecodePool {
                     } else {
                         pkt.flags
                     };
-                    match worker.tx.try_send(StreamPkt {
+                    let mut outgoing = Some(StreamPkt {
                         kind: pkt.kind,
                         flags,
                         capture_qpc: pkt.capture_qpc,
                         data: std::mem::take(&mut pkt_buf),
-                    }) {
-                        Ok(()) if is_video && flags & PKT_FLAG_KEYFRAME != 0 => {
-                            worker.needs_idr = false;
-                        }
-                        Ok(()) => {}
-                        Err(
-                            mpsc::TrySendError::Full(packet)
-                            | mpsc::TrySendError::Disconnected(packet),
-                        ) => {
-                            pkt_buf = packet.data;
-                            if !worker.needs_idr {
-                                tracing::debug!(id, "decode queue full; recovering at next IDR");
+                    });
+                    // AirPlay uses infinite-GOP H.264 (no periodic IDR until rotation).
+                    // Never drop a P-frame during cold D3D11VA init (~100ms) or Wi-Fi bursts:
+                    // wait briefly for the 0.8ms/frame hardware decoder to drain instead of
+                    // setting `needs_idr = true` and freezing the video stream for 30+ seconds.
+                    for _ in 0..100 {
+                        let Some(packet_to_send) = outgoing.take() else {
+                            break;
+                        };
+                        match worker.tx.try_send(packet_to_send) {
+                            Ok(()) => {
+                                if is_video && flags & PKT_FLAG_KEYFRAME != 0 {
+                                    worker.needs_idr = false;
+                                }
+                                break;
                             }
-                            worker.needs_idr = true;
+                            Err(mpsc::TrySendError::Full(packet)) => {
+                                outgoing = Some(packet);
+                                if stop_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(mpsc::TrySendError::Disconnected(packet)) => {
+                                outgoing = Some(packet);
+                                break;
+                            }
                         }
+                    }
+                    if let Some(unsent) = outgoing {
+                        pkt_buf = unsent.data;
+                        if !worker.needs_idr {
+                            tracing::warn!(id, "decode queue saturated >200ms; recovering at next IDR");
+                        }
+                        worker.needs_idr = true;
                     }
                 }
                 for (_, worker) in workers {
@@ -495,7 +515,9 @@ fn spawn_stream_worker(
     frames: FrameMailbox,
     proxy: EventLoopProxy<AppWakeEvent>,
 ) -> Option<Worker> {
-    let (tx, rx) = mpsc::sync_channel::<StreamPkt>(8);
+    // 32-frame capacity (~530ms @ 60fps) absorbs cold D3D11VA init (~120ms) and Wi-Fi bursts
+    // without dropping a single P-frame on infinite-GOP AirPlay streams.
+    let (tx, rx) = mpsc::sync_channel::<StreamPkt>(32);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let handle = thread::Builder::new()
