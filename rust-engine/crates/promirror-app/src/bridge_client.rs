@@ -323,8 +323,20 @@ impl Drop for BridgeClient {
             *guard = None;
         }
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            // Give libairplay.dll a brief grace window to send Bonjour mDNS goodbye cleanly.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(_)) = c.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !exited {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
         if !self.job.0.is_null() {
             unsafe {

@@ -109,6 +109,12 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win3
     windows::Win32::Foundation::BOOL(1)
 }
 
+static AIRPLAY_UID: OnceLock<String> = OnceLock::new();
+
+fn stable_airplay_uid() -> &'static str {
+    AIRPLAY_UID.get_or_init(generate_guid_31)
+}
+
 fn generate_guid_31() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -756,7 +762,7 @@ unsafe fn start_airplay_server(
         return -1;
     };
     let log_path = std::env::temp_dir().join("ProMirrorRust.AirPlayBridge.log");
-    let uid = generate_guid_31();
+    let uid = stable_airplay_uid();
     let mut mgr: AirplayManagerStruct = std::mem::zeroed();
     copy_wide_str(&mut mgr.m_arc_app_name, server_name);
     copy_wide_str(&mut mgr.m_arc_log_name, &log_path.to_string_lossy());

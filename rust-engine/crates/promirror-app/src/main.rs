@@ -2219,7 +2219,35 @@ impl ProMirrorApp {
             }
         }
         if actions.airplay_restart_requested {
-            if let Some(b) = self.bridge.as_ref() {
+            if self.native_usb.is_some() {
+                // Pure-Rust USB owns wired connections, so the 32-bit bridge ONLY hosts AirPlay.
+                // Respawning the bridge process guarantees libairplay.dll's Bonjour sockets are
+                // 100% closed and flushed (libairplay's in-process StopAirplay leaks old mDNS
+                // handles and causes duplicate ProMirror entries on iPhone).
+                self.bridge = None;
+                if self.shared_config.airplay_enabled {
+                    std::thread::sleep(Duration::from_millis(150));
+                    match BridgeClient::spawn(
+                        &self.session,
+                        &self.shared_config.airplay_name,
+                        self.shared_config.airplay_resolution,
+                        true,
+                        false,
+                        self.proxy.clone(),
+                    ) {
+                        Ok(b) => {
+                            self.bridge = Some(b);
+                        }
+                        Err(e) => {
+                            if let Some(primary) = self.slots.first_mut() {
+                                primary.state.set_toast(format!("Lỗi khởi động lại AirPlay: {e}"));
+                            }
+                        }
+                    }
+                } else if let Some(primary) = self.slots.first_mut() {
+                    primary.state.airplay_ok = false;
+                }
+            } else if let Some(b) = self.bridge.as_ref() {
                 b.restart_airplay(&self.shared_config.airplay_name);
             }
         }
