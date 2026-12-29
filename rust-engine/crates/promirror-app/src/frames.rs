@@ -94,6 +94,7 @@ impl StreamHealth {
 
 struct Stream {
     pacer: Pacer<DecodedFrame>,
+    steady: bool,
     format: Option<VideoFormat>,
     health: Arc<StreamHealth>,
     decoded: u64,
@@ -113,6 +114,8 @@ pub struct StreamCounters {
 /// Newest pictures of every stream.
 pub struct FrameHub {
     streams: Mutex<HashMap<u32, Stream>>,
+    /// When true, bypasses the VBlank pacer on AirPlay too for minimum tap-to-display latency.
+    low_latency: AtomicBool,
     /// Set when the presenter has something to look at.
     pub wake: WakeEvent,
     formats: mpsc::Sender<(u32, VideoFormat)>,
@@ -126,15 +129,33 @@ impl FrameHub {
     ) -> windows::core::Result<(Arc<Self>, mpsc::Receiver<(u32, VideoFormat)>)> {
         let (formats, rx) = mpsc::channel();
         let wake = WakeEvent::new()?;
-        Ok((Arc::new(Self { streams: Mutex::default(), wake, formats, proxy }), rx))
+        Ok((
+            Arc::new(Self {
+                streams: Mutex::default(),
+                low_latency: AtomicBool::new(false),
+                wake,
+                formats,
+                proxy,
+            }),
+            rx,
+        ))
+    }
+
+    pub fn set_low_latency(&self, enabled: bool) {
+        self.low_latency.store(enabled, Ordering::Release);
+        for stream in self.streams.lock().unwrap().values_mut() {
+            stream.pacer.immediate = stream.steady || enabled;
+        }
+        self.wake.set();
     }
 
     pub fn open(&self, stream_id: u32, steady: bool) -> Arc<StreamHealth> {
         let health = Arc::new(StreamHealth::default());
         let mut pacer = Pacer::default();
-        pacer.immediate = steady;
+        pacer.immediate = steady || self.low_latency.load(Ordering::Acquire);
         let stream = Stream {
             pacer,
+            steady,
             format: None,
             health: health.clone(),
             decoded: 0,

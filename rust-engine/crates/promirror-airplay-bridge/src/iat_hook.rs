@@ -1,7 +1,11 @@
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows::Win32::System::Memory::{
+    VirtualProtect, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 // Pinned IAT slot RVAs verified against PE import tables on 2026-12-18:
 // libairplay.dll SHA-256: DCCE03C80D8E24594EE2270AE14FF5074CB3342252A9263AAEE81DDE33A46A96
@@ -16,6 +20,12 @@ pub const RVA_IAT_GETHOSTBYNAME: usize = 0x0B22F4;
 pub const RVA_SHAIRPLAY_IAT_SETSOCKOPT: usize = 0x03218C;
 pub const RVA_SHAIRPLAY_IAT_SEND: usize = 0x0321A0;
 pub const RVA_SHAIRPLAY_IAT_ACCEPT: usize = 0x0321B4;
+
+/// Verified `call raop_buffer_dequeue` inside `libshairplay-1.dll!raop_rtp_thread_audio`
+/// (SHA-256 `5D13A647...`): `0x100133E5: E8 56 F5 FF FF` -> `0x10012940`.
+pub const RVA_SHAIRPLAY_CALL_DEQUEUE: usize = 0x0133E5;
+pub const RVA_SHAIRPLAY_FUNC_DEQUEUE: usize = 0x012940;
+pub const BYTES_SHAIRPLAY_CALL_DEQUEUE: [u8; 5] = [0xE8, 0x56, 0xF5, 0xFF, 0xFF];
 
 pub const RVA_IAT_WX_SOUND_CREATE: usize = 0x0B2324;
 pub const RVA_IAT_WX_SOUND_WRITE: usize = 0x0B2328;
@@ -126,5 +136,55 @@ pub unsafe fn patch_iat_if_matches(
     );
 
     tracing::info!(label, rva = format_args!("0x{rva:X}"), "hooked IAT slot");
+    true
+}
+
+/// Redirects a single verified 5-byte x86 relative `call rel32` instruction (`E8 xx xx xx xx`)
+/// to `replacement`, ONLY if the existing 5 bytes match `expected_bytes` verbatim.
+pub unsafe fn patch_rel32_call_if_matches(
+    module: HMODULE,
+    rva: usize,
+    expected_bytes: &[u8; 5],
+    replacement: *const c_void,
+    label: &str,
+) -> bool {
+    let site = (module.0 as usize + rva) as *mut u8;
+    let current = std::slice::from_raw_parts(site, 5);
+    if current != expected_bytes {
+        tracing::warn!(
+            label,
+            rva = format_args!("0x{rva:X}"),
+            ?current,
+            ?expected_bytes,
+            "call site bytes mismatch; skipping hook"
+        );
+        return false;
+    }
+
+    let next_ip = (site as usize).wrapping_add(5);
+    let rel = (replacement as usize).wrapping_sub(next_ip) as i32;
+    let mut patched = [0xE8u8; 5];
+    patched[1..5].copy_from_slice(&rel.to_le_bytes());
+
+    let mut old_protect = PAGE_PROTECTION_FLAGS(0);
+    if VirtualProtect(
+        site as *const c_void,
+        5,
+        PAGE_EXECUTE_READWRITE,
+        &mut old_protect,
+    )
+    .is_err()
+    {
+        tracing::error!(label, "VirtualProtect(PAGE_EXECUTE_READWRITE) failed");
+        return false;
+    }
+
+    std::ptr::copy_nonoverlapping(patched.as_ptr(), site, 5);
+    let _ = FlushInstructionCache(GetCurrentProcess(), Some(site as *const c_void), 5);
+
+    let mut tmp = PAGE_PROTECTION_FLAGS(0);
+    let _ = VirtualProtect(site as *const c_void, 5, old_protect, &mut tmp);
+
+    tracing::info!(label, rva = format_args!("0x{rva:X}"), "hooked relative call site");
     true
 }

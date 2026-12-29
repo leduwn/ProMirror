@@ -11,6 +11,7 @@
 
 #![cfg(target_arch = "x86")]
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
@@ -282,6 +283,64 @@ unsafe fn cstr_lossy(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+type FnRaopBufferDequeue =
+    unsafe extern "C" fn(*mut c_void, *mut c_int, c_int) -> *mut u8;
+
+static ORIG_RAOP_BUFFER_DEQUEUE: OnceLock<FnRaopBufferDequeue> = OnceLock::new();
+
+/// Maximum time to wait for an RTCP UDP audio retransmission before skipping that 1 lost packet
+/// instead of letting `libshairplay-1.dll` stall for 32 packets (348 ms).
+const AUDIO_RESEND_MAX_WAIT: Duration = Duration::from_millis(28);
+const AUDIO_MISSING_POLL_SLEEP: Duration = Duration::from_millis(2);
+
+thread_local! {
+    static DEQUEUE_MISSING_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static DEQUEUE_FORCED_CONCEAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Replaces the `call raop_buffer_dequeue` inside `libshairplay-1.dll!raop_rtp_thread_audio`:
+/// 1. Kills the 100% CPU busy-spin on `CriticalSection` when a single UDP packet is missing
+///    (sleeping 2 ms yields immediately to `raop_rtp_thread_udp` so the retransmit is received).
+/// 2. Caps missing-packet wait at 28 ms instead of 32 packets (348 ms), preventing massive audio
+///    stalls followed by 32-packet bursts.
+unsafe extern "C" fn hooked_raop_buffer_dequeue(
+    raop_buf: *mut c_void,
+    length: *mut c_int,
+    no_resend: c_int,
+) -> *mut u8 {
+    let Some(&orig) = ORIG_RAOP_BUFFER_DEQUEUE.get() else {
+        return std::ptr::null_mut();
+    };
+    let ptr = orig(raop_buf, length, no_resend);
+    if !ptr.is_null() {
+        DEQUEUE_MISSING_SINCE.with(|s| s.set(None));
+        DEQUEUE_FORCED_CONCEAL.with(|f| f.set(false));
+        return ptr;
+    }
+    if no_resend != 0 {
+        return std::ptr::null_mut();
+    }
+    let now = Instant::now();
+    let started = DEQUEUE_MISSING_SINCE.with(|s| match s.get() {
+        Some(t) => t,
+        None => {
+            s.set(Some(now));
+            now
+        }
+    });
+    if now.duration_since(started) >= AUDIO_RESEND_MAX_WAIT {
+        DEQUEUE_MISSING_SINCE.with(|s| s.set(None));
+        let forced = orig(raop_buf, length, 1);
+        if !forced.is_null() {
+            DEQUEUE_FORCED_CONCEAL.with(|f| f.set(true));
+        }
+        return forced;
+    }
+    // Yield CPU + CriticalSection cleanly so `raop_rtp_thread_udp` can enqueue the missing packet.
+    thread::sleep(AUDIO_MISSING_POLL_SLEEP);
+    std::ptr::null_mut()
+}
+
 // --- Direct `libshairplay-1.dll` Audio Callbacks (AAC-ELD/ALAC already decoded to 16-bit PCM!) ---
 
 struct ShairplayAudioSession {
@@ -291,6 +350,8 @@ struct ShairplayAudioSession {
     gain_bits: AtomicU32,
     thread_boosted: AtomicBool,
     scaled_scratch: Mutex<Vec<u8>>,
+    /// Last stereo frame emitted, used for click-free fade-out/fade-in when a lost packet is skipped.
+    plc_state: Mutex<([i16; 2], bool)>,
 }
 
 unsafe extern "C" fn cb_audio_init(
@@ -328,6 +389,7 @@ unsafe extern "C" fn cb_audio_init(
         gain_bits: AtomicU32::new(1.0f32.to_bits()),
         thread_boosted: AtomicBool::new(false),
         scaled_scratch: Mutex::new(Vec::with_capacity(4096)),
+        plc_state: Mutex::new(([0, 0], false)),
     });
     Box::into_raw(sess) as *mut c_void
 }
@@ -349,17 +411,76 @@ unsafe extern "C" fn cb_audio_process(
         return;
     }
     let slice = std::slice::from_raw_parts(buffer, buflen as usize);
-    // Silence is sent too, so that the player's clock keeps running while the phone is muted.
+    let concealed = DEQUEUE_FORCED_CONCEAL.with(|f| f.replace(false));
     let gain = f32::from_bits(sess.gain_bits.load(Ordering::Relaxed));
-    if gain >= 0.999 {
+    let ch = sess.channels.max(1) as usize;
+
+    let mut plc = sess.plc_state.lock().ok();
+    let need_fade_in = plc.as_ref().is_some_and(|p| p.1);
+
+    // Silence is sent too, so that the player's clock keeps running while the phone is muted.
+    if gain >= 0.999 && !concealed && !need_fade_in {
+        if let Some(ref mut p) = plc {
+            if ch >= 2 && slice.len() >= 4 {
+                let n = slice.len();
+                p.0 = [
+                    i16::from_le_bytes([slice[n - 4], slice[n - 3]]),
+                    i16::from_le_bytes([slice[n - 2], slice[n - 1]]),
+                ];
+            }
+        }
         media_hooks::push_audio_pcm(sess.audio_id, sess.sample_rate, sess.channels, slice);
     } else if let Ok(mut buf) = sess.scaled_scratch.lock() {
         buf.clear();
         buf.reserve(slice.len());
-        for chunk in slice.chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-            let scaled = ((s as f32) * gain).round() as i16;
-            buf.extend_from_slice(&scaled.to_le_bytes());
+        let frame_bytes = ch * 2;
+        let frames = slice.len() / frame_bytes;
+        const FADE_FRAMES: usize = 32; // ~0.7 ms click-free edge ramp
+
+        if concealed && ch >= 2 {
+            // Smoothly decay from the previous packet's last sample to zero (no hard step click).
+            let prev = plc.as_ref().map_or([0i16, 0], |p| p.0);
+            for f in 0..frames {
+                let (l, r) = if f < FADE_FRAMES {
+                    let t = 1.0f32 - (f as f32 + 1.0) / (FADE_FRAMES as f32 + 1.0);
+                    (((prev[0] as f32) * t * gain).round() as i16, ((prev[1] as f32) * t * gain).round() as i16)
+                } else {
+                    (0i16, 0i16)
+                };
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                for _ in 2..ch {
+                    buf.extend_from_slice(&0i16.to_le_bytes());
+                }
+            }
+            if let Some(ref mut p) = plc {
+                p.0 = [0, 0];
+                p.1 = true;
+            }
+        } else {
+            let mut last = [0i16; 2];
+            for f in 0..frames {
+                let ramp = if need_fade_in && f < FADE_FRAMES {
+                    (f as f32 + 1.0) / (FADE_FRAMES as f32 + 1.0)
+                } else {
+                    1.0
+                };
+                let scale = gain * ramp;
+                let base = f * frame_bytes;
+                for c in 0..ch {
+                    let off = base + c * 2;
+                    let s = i16::from_le_bytes([slice[off], slice[off + 1]]);
+                    let scaled = ((s as f32) * scale).round().clamp(-32768.0, 32767.0) as i16;
+                    if c < 2 {
+                        last[c] = scaled;
+                    }
+                    buf.extend_from_slice(&scaled.to_le_bytes());
+                }
+            }
+            if let Some(ref mut p) = plc {
+                p.0 = last;
+                p.1 = false;
+            }
         }
         media_hooks::push_audio_pcm(sess.audio_id, sess.sample_rate, sess.channels, &buf);
     }
@@ -1226,7 +1347,24 @@ impl DirectShairplayHost {
                 .map_err(|e| format!("LoadLibraryW(libshairplay-1.dll) failed: {e}"))?
         };
         let hooked = unsafe { net_hooks::install_shairplay_hooks(h_shairplay, note_contact) };
-        tracing::info!(hooked, "direct libshairplay-1.dll WS2_32 IAT hooks installed");
+        let dequeue_hooked = unsafe {
+            let orig_ptr =
+                (h_shairplay.0 as usize + crate::iat_hook::RVA_SHAIRPLAY_FUNC_DEQUEUE) as *const c_void;
+            let orig_fn: FnRaopBufferDequeue = std::mem::transmute(orig_ptr);
+            let _ = ORIG_RAOP_BUFFER_DEQUEUE.set(orig_fn);
+            crate::iat_hook::patch_rel32_call_if_matches(
+                h_shairplay,
+                crate::iat_hook::RVA_SHAIRPLAY_CALL_DEQUEUE,
+                &crate::iat_hook::BYTES_SHAIRPLAY_CALL_DEQUEUE,
+                hooked_raop_buffer_dequeue as *const c_void,
+                "libshairplay!raop_buffer_dequeue",
+            )
+        };
+        tracing::info!(
+            hooked,
+            dequeue_hooked,
+            "direct libshairplay-1.dll audio & WS2_32 hooks installed"
+        );
 
         let fn_raop_init: FnRaopInit =
             load_sym(h_shairplay, b"raop_init\0").ok_or("missing raop_init")?;

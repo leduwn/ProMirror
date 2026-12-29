@@ -5,11 +5,11 @@
 
 use crate::latency::DelayTrend;
 
-const PEAK_SECONDS: usize = 6;
+const PEAK_SECONDS: usize = 20;
 /// Silence longer than this is a pause in playback, not a late packet.
 const PAUSE_MS: f64 = 150.0;
-const MARGIN_MS: f64 = 3.0;
-const MAX_JITTER_MS: f64 = 60.0;
+const MARGIN_MS: f64 = 4.0;
+const MAX_JITTER_MS: f64 = 95.0;
 
 pub struct JitterTarget {
     trend: DelayTrend<2>,
@@ -205,5 +205,21 @@ mod tests {
             j.on_packet(i as f64 * 10.0 + paused, 10.0);
         }
         assert!(j.target_ms(10.0) < 30.0, "{}", j.target_ms(10.0));
+    }
+
+    #[test]
+    fn periodic_wifi_hiccups_every_12s_are_remembered_without_underruns() {
+        // Real Wi-Fi routers & iOS background scans cause 45-55 ms bursts every 10-15 s.
+        // With a 20 s window, the second-worst peak remembers them and prevents repeat underruns.
+        let mut j = JitterTarget::new(20.0);
+        for i in 0..3_000 {
+            let late = if i > 0 && i % 1_200 == 0 { 55.0 } else { 0.0 };
+            j.on_packet(i as f64 * 10.0 + late, 10.0);
+        }
+        assert!(
+            j.target_ms(10.0) >= 65.0,
+            "expected periodic 55ms Wi-Fi bursts to raise target, got {:.1}ms",
+            j.target_ms(10.0)
+        );
     }
 }

@@ -762,6 +762,7 @@ impl ProMirrorApp {
                 .expect("video ring");
 
         // Start dedicated multi-threaded per-stream H.264 decode pool (ZERO UI thread blocking!)
+        self.hub.set_low_latency(cfg.low_latency_display);
         let decode_pool = VideoDecodePool::start(
             video_consumer,
             d3d.mf_dxgi_manager.clone(),
@@ -2288,6 +2289,9 @@ impl ProMirrorApp {
                 != self.slots[idx].state.config.low_latency_display;
             self.shared_config = self.slots[idx].state.config.clone();
             self.sync_shared_config_to_slots();
+            if display_changed {
+                self.hub.set_low_latency(self.shared_config.low_latency_display);
+            }
             if let Some(d3d) = self.d3d.as_ref().filter(|_| display_changed) {
                 // A window cannot change the way it is drawn, so it is replaced.
                 for slot in self.slots.iter_mut().filter(|slot| slot.output.is_some()) {

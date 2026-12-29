@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-airplay"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "aes",
  "ctr",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-airplay-bridge"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "aes",
  "ctr",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-app"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "egui",
  "image",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-audio"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "promirror-core",
  "promirror-ipc",
@@ -1402,11 +1402,11 @@ dependencies = [
 
 [[package]]
 name = "promirror-core"
-version = "2.5.3"
+version = "2.5.4"
 
 [[package]]
 name = "promirror-engine-x64"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "promirror-audio",
  "promirror-ipc",
@@ -1420,14 +1420,14 @@ dependencies = [
 
 [[package]]
 name = "promirror-ipc"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "promirror-media"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "promirror-core",
  "promirror-ipc",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-probe"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "promirror-ipc",
  "tracing",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-usb-ios"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "base64 0.22.1",
  "rustls",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "promirror-vcam"
-version = "2.5.3"
+version = "2.5.4"
 dependencies = [
  "promirror-ipc",
  "tracing",

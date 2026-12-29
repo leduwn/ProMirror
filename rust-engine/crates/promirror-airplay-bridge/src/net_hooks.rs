@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void, CStr, OsString};
 use std::net::Ipv4Addr;
@@ -64,6 +65,8 @@ type FnSendArp = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
 type FnSetsockopt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
 type FnAccept = unsafe extern "system" fn(SOCKET, *mut SOCKADDR, *mut c_int) -> SOCKET;
 type FnRecv = unsafe extern "system" fn(SOCKET, *mut u8, c_int, c_int) -> c_int;
+type FnRecvFrom =
+    unsafe extern "system" fn(SOCKET, *mut u8, c_int, c_int, *mut SOCKADDR, *mut c_int) -> c_int;
 type FnSend = unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int) -> c_int;
 
 #[repr(C)]
@@ -83,6 +86,7 @@ static ORIG_SETSOCKOPT: OnceLock<FnSetsockopt> = OnceLock::new();
 static ORIG_ACCEPT: OnceLock<FnAccept> = OnceLock::new();
 static ORIG_SEND: OnceLock<FnSend> = OnceLock::new();
 static ORIG_RECV: OnceLock<FnRecv> = OnceLock::new();
+static ORIG_RECVFROM: OnceLock<FnRecvFrom> = OnceLock::new();
 /// Told the address of every phone that asks for a sound or picture stream.
 static ON_SETUP: OnceLock<fn(Ipv4Addr)> = OnceLock::new();
 
@@ -195,6 +199,21 @@ pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE, on_setup: fn(Ipv4Add
                     p as *const c_void,
                     hooked_recv as *const c_void,
                     "libshairplay!recv",
+                ) {
+                    applied += 1;
+                }
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"recvfrom\0".as_ptr())) {
+            let f: FnRecvFrom = std::mem::transmute(p);
+            let _ = ORIG_RECVFROM.set(f);
+            if let Some(slot) = find_iat_slot(h_shairplay, p as *const c_void) {
+                if patch_iat_if_matches(
+                    h_shairplay,
+                    slot,
+                    p as *const c_void,
+                    hooked_recvfrom as *const c_void,
+                    "libshairplay!recvfrom",
                 ) {
                     applied += 1;
                 }
@@ -647,6 +666,30 @@ unsafe extern "system" fn hooked_recv(
         }
     }
     n
+}
+
+/// Elevates `libshairplay-1.dll`'s UDP RTP receiver thread (`raop_rtp_thread_udp`) to
+/// `THREAD_PRIORITY_HIGHEST` + MMCSS `"Pro Audio"` so incoming Wi-Fi audio & resend packets are
+/// never starved by `raop_rtp_thread_audio` or video threads.
+unsafe extern "system" fn hooked_recvfrom(
+    s: SOCKET,
+    buf: *mut u8,
+    len: c_int,
+    flags: c_int,
+    from: *mut SOCKADDR,
+    fromlen: *mut c_int,
+) -> c_int {
+    thread_local! {
+        static UDP_AUDIO_THREAD_BOOSTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if !UDP_AUDIO_THREAD_BOOSTED.with(|b| b.replace(true)) {
+        crate::media_hooks::boost_media_thread_pub(true);
+    }
+    let orig = match ORIG_RECVFROM.get() {
+        Some(f) => *f,
+        None => return -1,
+    };
+    orig(s, buf, len, flags, from, fromlen)
 }
 
 unsafe extern "system" fn hooked_setsockopt(

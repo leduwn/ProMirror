@@ -37,7 +37,7 @@ pub const BRIDGE_SOURCE: u32 = 1;
 const USB_SOURCES: std::ops::Range<u32> = 10_000..20_000;
 
 /// Lateness to allow for before any has been measured.
-const WIFI_JITTER_MS: f64 = 12.0;
+const WIFI_JITTER_MS: f64 = 20.0;
 const USB_JITTER_MS: f64 = 5.0;
 /// A source that has sent nothing for this long no longer competes for the output.
 const SOURCE_SILENT_MS: f64 = 500.0;

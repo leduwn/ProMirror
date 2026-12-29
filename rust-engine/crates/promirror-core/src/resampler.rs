@@ -200,7 +200,7 @@ impl AdaptiveResampler {
             self.smooth_drift = 1.0;
             self.gain = 0.0;
             self.primed = true;
-        } else if ring.len() > start + frames(self.target_fill_ms.max(32.0)) {
+        } else if ring.len() > start + frames(self.target_fill_ms.max(55.0)) {
             // Far more than jitter explains: the backlog of a stall. Waiting for the speed
             // correction to absorb it would leave the sound late for many seconds.
             ring.skip_blended(ring.len() - start);
