@@ -1,8 +1,11 @@
-; Inno Setup Script for ProMirror Pure Rust v2.4.0
+; Inno Setup script for ProMirror Rust
 ; Standalone offline installer (Direct3D11 + Dedicated Output Window + iOS AirPlay & USB + 4 Native-Aspect Virtual Cameras)
 
 #define MyAppName "ProMirror"
-#define MyAppVersion "2.4.0"
+#define MyAppVersion "2.5.0"
+#ifndef MyStageDir
+  #define MyStageDir "..\dist\ProMirror-Rust-" + MyAppVersion
+#endif
 #define MyAppPublisher "ProMirror"
 #define MyAppExeName "ProMirror.exe"
 
@@ -36,7 +39,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; Pure Rust 64-bit ProMirror.exe + 32-bit protocol bridge + ProMirror-Driver.exe + PreDriver + native DLLs
-Source: "app_rust\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "*.pdb"
+Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion; Excludes: "*.pdb"
 
 ; Offline dependencies (installed silently only if missing)
 Source: "dependencies\Bonjour64.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall
