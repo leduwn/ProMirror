@@ -102,10 +102,10 @@ float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
 // Separable 4x4 Lanczos-2 downscaler in screen-space (rotation-invariant via ddx/ddy)
 // with local 2x2 min/max Anti-Ringing (matches OBS Lanczos / mpv crispness without halos).
 float sample_y_lanczos2_ar(float2 uv, float2 du, float2 dv, float2 max_uv) {
-    // Symmetric Lanczos-2 taps at offsets {-1.35, -0.45, +0.45, +1.35} dst pixels:
-    // lanczos2(0.45) = +0.6366198, lanczos2(1.35) = -0.0954930.
-    static const float offs[4] = { -1.35, -0.45, 0.45, 1.35 };
-    static const float wts[4]  = { -0.0954930, 0.6366198, 0.6366198, -0.0954930 };
+    // Prefilter-compensated symmetric Lanczos-2 taps at {-1.25, -0.40, +0.40, +1.25} dst pixels:
+    // lanczos2(0.40) = +0.706980, lanczos2(1.25) = -0.081062.
+    static const float offs[4] = { -1.25, -0.40, 0.40, 1.25 };
+    static const float wts[4]  = { -0.081062, 0.706980, 0.706980, -0.081062 };
 
     float sum = 0.0;
     float wsum = 0.0;
@@ -218,20 +218,21 @@ float4 ps_main(VsOut i) : SV_Target {
         Y + 1.8556 * Cb
     ));
 
-    // Real-time GPU Color Grading (Original / PUBG Mobile / Eye Care / Custom sliders)
+    // Real-time GPU Color Grading (identical broadcast math on Output Window, Preview & VCam):
+    // 1. Brightness & contrast (clamped before saturation to prevent highlight hue clipping).
     if (abs(brightness) > 0.0005 || abs(contrast - 1.0) > 0.0005) {
-        rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
+        rgb = saturate((rgb - 0.5) * contrast + 0.5 + brightness);
     }
+    // 2. BT.709 perceptual saturation.
     if (abs(saturation - 1.0) > 0.0005) {
         float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb = lerp(float3(luma, luma, luma), rgb, saturation);
+        rgb = saturate(lerp(float3(luma, luma, luma), rgb, saturation));
     }
-    if (abs(warmth) > 0.1) {
+    // 3. Multiplicative white-balance warmth (keeps pure black #000000 untouched, zero muddy lift).
+    if (abs(warmth) > 0.05) {
         float w = warmth / 100.0;
-        rgb.r += w * 0.16;
-        rgb.g += w * 0.04;
-        rgb.b -= w * 0.18;
+        rgb = saturate(rgb * float3(1.0 + w * 0.22, 1.0 + w * 0.04, 1.0 - w * 0.24));
     }
 
-    return float4(saturate(rgb), 1.0);
+    return float4(rgb, 1.0);
 }

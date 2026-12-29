@@ -314,8 +314,8 @@ impl GpuNv12Processor {
         let src_aspect = (eff_w / eff_h.max(1.0)).max(0.01);
         let dst_aspect = (dst_w as f32) / (dst_h as f32);
         let aspect_rel_diff = ((dst_aspect / src_aspect) - 1.0).abs();
-        let dst_scale = if aspect_rel_diff < 0.008 {
-            // Within 0.8% (1-2px even-pixel rounding tolerance): fill edge-to-edge with zero black hairlines.
+        let dst_scale = if aspect_rel_diff < 0.004 {
+            // Within 0.4% (exact native even-pixel rounding tolerance): fill edge-to-edge cleanly.
             [1.0, 1.0]
         } else if dst_aspect > src_aspect {
             [src_aspect / dst_aspect, 1.0]
@@ -547,10 +547,12 @@ mod tests {
     }
 
     #[test]
-    fn gpu_nv12_processor_initializes_on_d3d11() {
+    fn gpu_nv12_processor_and_vcam_exporter_initialize_on_d3d11() {
         let d3d = crate::d3d11_ctx::D3d11Context::new()
             .expect("D3d11Context::new failed");
         let _proc = GpuNv12Processor::new(d3d.device.clone(), d3d.context.clone())
             .expect("GpuNv12Processor::new failed");
+        let _vcam = crate::vcam_export::GpuVcamExporter::new(d3d.device.clone(), d3d.context.clone())
+            .expect("GpuVcamExporter::new failed");
     }
 }

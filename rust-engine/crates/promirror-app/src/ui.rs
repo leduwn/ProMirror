@@ -119,8 +119,9 @@ pub struct AppState {
     pub toolbar_open: bool,
 
     // Display options
-    pub vivid_color: bool,
     pub fast_decode_mode: bool,
+    // Live physical pixel size of the dedicated Output window (`w × h`)
+    pub output_px_size: (u32, u32),
 
     // Whiteboard state
     pub whiteboard_on: bool,
@@ -185,8 +186,8 @@ impl AppState {
             fullscreen: false,
             simple_mode: false,
             toolbar_open: true,
-            vivid_color: true,
             fast_decode_mode: true,
+            output_px_size: (0, 0),
             whiteboard_on: false,
             wb_color: Color32::from_rgb(239, 68, 68),
             wb_width: 3.5,
@@ -2268,14 +2269,20 @@ fn render_settings_body(
 
                                 // 2. Cài đặt hiển thị (matches original screenshot!)
                                 section_heading(ui, "Cài đặt hiển thị");
-                                ui.label(RichText::new("Màu sắc hình ảnh").size(12.5).color(TEXT_PRIMARY));
+                                ui.label(RichText::new("Màu sắc hình ảnh (áp dụng trực tiếp lên Output & Camera ảo)").size(12.0).color(TEXT_PRIMARY));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 24.0;
-                                    if pro_radio(ui, state.vivid_color, "Rực rỡ") {
-                                        state.vivid_color = true;
+                                    if pro_radio(ui, state.config.vivid_color, "Rực rỡ") {
+                                        if !state.config.vivid_color {
+                                            state.config.vivid_color = true;
+                                            actions.config_changed = true;
+                                        }
                                     }
-                                    if pro_radio(ui, !state.vivid_color, "Tiêu chuẩn") {
-                                        state.vivid_color = false;
+                                    if pro_radio(ui, !state.config.vivid_color, "Tiêu chuẩn") {
+                                        if state.config.vivid_color {
+                                            state.config.vivid_color = false;
+                                            actions.config_changed = true;
+                                        }
                                     }
                                 });
                                 ui.add_space(2.0);
@@ -2326,6 +2333,22 @@ fn render_settings_body(
                                 if pro_slider(ui, "Độ tương phản", &mut state.config.contrast_value, 0, 100, "") {
                                     actions.config_changed = true;
                                 }
+                                if pro_slider(ui, "Nhiệt độ màu (Lạnh ↔ Ấm)", &mut state.config.warmth_value, -50, 50, "") {
+                                    actions.config_changed = true;
+                                }
+                                if pro_slider(ui, "Độ nét (CAS)", &mut state.config.sharpness_value, 0, 100, "%") {
+                                    actions.config_changed = true;
+                                }
+                                let (eff_w, eff_h) = state.effective_video_size();
+                                let color_status = if state.output_px_size.0 > 0 && eff_w > 0 {
+                                    format!(
+                                        "● Output đang xuất: {}×{} (tỉ lệ gốc {}×{} • đồng bộ màu GPU)",
+                                        state.output_px_size.0, state.output_px_size.1, eff_w, eff_h
+                                    )
+                                } else {
+                                    "● Mọi tinh chỉnh màu & độ nét áp dụng trực tiếp trên GPU cho cửa sổ Output và Camera ảo.".to_string()
+                                };
+                                ui.add(egui::Label::new(RichText::new(color_status).size(11.5).color(TEXT_SECONDARY)).wrap());
 
                                 section_divider(ui);
 
@@ -2459,6 +2482,7 @@ fn render_settings_body(
                                 );
                                 if reset_resp.clicked() {
                                     state.config.apply_preset(ColorPreset::Original);
+                                    state.config.vivid_color = false;
                                     state.config.vcam_enabled = false;
                                     state.config.auto_fullscreen = false;
                                     state.config.fullscreen_stretch = false;

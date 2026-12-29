@@ -351,20 +351,23 @@ impl MirrorWindowSlot {
 
         let title = self.output_title();
         let app_icon = load_app_window_icon();
-        // Start directly at the exact current video cutout size (even physical pixels) so OBS /
-        // TikTok LIVE Studio never latches onto a tiny 360x640 placeholder on frame 1!
+        // Start directly at the exact native-aspect even physical size so OBS / TikTok LIVE Studio
+        // lock onto exact native proportions on frame 1!
         let (init_w, init_h) = {
             let sz = self.window.inner_size();
             let ppp = self.window.scale_factor() as f32;
+            let (nv_w, nv_h) = self.state.effective_video_size();
             if sz.width >= 64 && sz.height >= 64 {
                 let screen = Rect::from_min_size(
                     Pos2::ZERO,
                     Vec2::new(sz.width as f32 / ppp, sz.height as f32 / ppp),
                 );
                 let (_pr, vr, _tb) = compute_mirror_layout(screen, &self.state);
-                let w = ((vr.width() * ppp).round().max(64.0) as u32) & !1;
-                let h = ((vr.height() * ppp).round().max(64.0) as u32) & !1;
-                (w, h)
+                let stretch = self.state.fullscreen && self.state.config.fullscreen_stretch;
+                let (_x, _y, w, h) = exact_native_even_bounds(0, 0, vr, ppp, nv_w, nv_h, stretch);
+                (w as u32, h as u32)
+            } else if nv_w >= 64 && nv_h >= 64 {
+                (nv_w & !1, nv_h & !1)
             } else {
                 (720u32, 1280u32)
             }
@@ -448,10 +451,12 @@ impl MirrorWindowSlot {
         }
         self.presenter.set_output(self.view, Output::None);
         self.state.using_output_window = false;
+        self.state.output_px_size = (0, 0);
     }
 
     /// Synchronizes the dedicated Output window's exact physical screen bounds with the Preview
-    /// bezel's `video_rect` cutout (0px drift across moves, resizes, DPI, rotation, and fullscreen!).
+    /// bezel's `video_rect` cutout, locking Output strictly to exact native aspect ratio & EVEN
+    /// physical pixels (0 black bars, 0 1px YUV420 blur across moves, resizes, DPI & rotation!).
     fn sync_output_bounds(&mut self) {
         let Some(out) = self.output.as_mut() else {
             return;
@@ -472,14 +477,11 @@ impl MirrorWindowSlot {
         );
         let (_phone_rect, video_rect, _tb) = compute_mirror_layout(screen, &self.state);
         let (ox, oy) = client_origin_screen(outer_hwnd);
-
-        let x = ox + (video_rect.left() * ppp).round() as i32;
-        let y = oy + (video_rect.top() * ppp).round() as i32;
-        // Snap Output window & swapchain to exact EVEN physical pixels (matches ApowerMirror
-        // `Width / 2 * 2, Height / 2 * 2`) so OBS / TikTok NV12/YUV420 encoders never blur by 1px.
-        let w = ((video_rect.width() * ppp).round().max(64.0) as i32) & !1;
-        let h = ((video_rect.height() * ppp).round().max(64.0) as i32) & !1;
-        let bounds = (x, y, w, h);
+        let (nv_w, nv_h) = self.state.effective_video_size();
+        let stretch = self.state.fullscreen && self.state.config.fullscreen_stretch;
+        let bounds = exact_native_even_bounds(ox, oy, video_rect, ppp, nv_w, nv_h, stretch);
+        let (x, y, w, h) = bounds;
+        self.state.output_px_size = (w as u32, h as u32);
 
         let size_changed = out.last_bounds.2 != w || out.last_bounds.3 != h;
         if out.last_bounds != bounds {
@@ -571,8 +573,8 @@ impl MirrorWindowSlot {
         let avail_phone_h = (max_h_budget - tb_extra_h).max(220.0);
 
         // Cap video size at its true native physical resolution (never needlessly upscale on 4K
-        // displays) while allowing up to 90-93% of work area (matching ApowerMirror `CalcSizeForShow`)
-        // so OBS / TikTok LIVE Studio capture the Output window at maximum crisp resolution!
+        // displays) while filling the work-area budget cleanly (matching ApowerMirror `CalcSizeForShow`)
+        // so OBS / TikTok LIVE Studio capture the Output window at maximum crisp native-aspect pixels!
         let native_h_logical = (vh as f64) / scale;
         let (pw, ph) = if ipad_bezel {
             let (pl, pt, pr, pb) = ipad_bezel_padding(landscape);
@@ -582,7 +584,6 @@ impl MirrorWindowSlot {
             let max_vid_h = (avail_phone_h - pad_h).max(160.0);
             let target_vid_h = max_vid_h
                 .min(native_h_logical.max(520.0))
-                .min(avail_phone_h * 0.92 - pad_h)
                 .max(360.0);
             let mut vh_out = target_vid_h.min(max_vid_h);
             let mut vw_out = vh_out * ar;
@@ -598,11 +599,8 @@ impl MirrorWindowSlot {
                 let (l, t, r, b) = bezel_inner_ratios(self.state.bezel, landscape);
                 ((1.0 - l - r) as f64, (1.0 - t - b) as f64)
             };
-            let target_fill = if landscape { 0.90 } else { 0.93 };
             let native_ph = native_h_logical / inner_ry;
-            let mut ph = avail_phone_h
-                .min(native_ph.max(520.0))
-                .min(avail_phone_h * target_fill);
+            let mut ph = avail_phone_h.min(native_ph.max(520.0));
             let mut pw = (ph * inner_ry * ar) / inner_rx;
             if pw > avail_phone_w {
                 let s = avail_phone_w / pw;
@@ -2162,9 +2160,11 @@ impl ProMirrorApp {
         for &idx in &mirroring_indices {
             let slot = &self.slots[idx];
             let scale = slot.window.scale_factor();
+            // Match ApowerMirror `CalcSizeForShow` (`WorkingArea.Width * 19/20`, full work-area height)
+            // without double-shrinking inside `compute_mirror_logical_size`.
             let per_w_budget =
                 ((wa_w - gap_px * ((count - 1) as f64)) * 0.96) / (count as f64) / scale;
-            let per_h_budget = (wa_h * 0.95) / scale;
+            let per_h_budget = (wa_h * 0.97) / scale;
             if let Some((lw, lh)) = slot.compute_mirror_logical_size(per_w_budget, per_h_budget) {
                 planned.push((idx, lw, lh, scale));
             }
@@ -3062,6 +3062,69 @@ fn map_winit_key(pk: PhysicalKey) -> Option<Key> {
     }
 }
 
+fn exact_native_even_bounds(
+    origin_x: i32,
+    origin_y: i32,
+    video_rect: Rect,
+    ppp: f32,
+    native_vw: u32,
+    native_vh: u32,
+    stretch: bool,
+) -> (i32, i32, i32, i32) {
+    let box_x = origin_x + (video_rect.left() * ppp).round() as i32;
+    let box_y = origin_y + (video_rect.top() * ppp).round() as i32;
+    let box_w = (video_rect.width() * ppp).round().max(64.0) as i32;
+    let box_h = (video_rect.height() * ppp).round().max(64.0) as i32;
+    let max_w = (box_w & !1).max(64);
+    let max_h = (box_h & !1).max(64);
+
+    if stretch || native_vw == 0 || native_vh == 0 {
+        let cx = box_x + (box_w - max_w) / 2;
+        let cy = box_y + (box_h - max_h) / 2;
+        return (cx, cy, max_w, max_h);
+    }
+
+    let ar = (native_vw as f64) / (native_vh as f64);
+    let (fit_w, fit_h) = if (max_w as f64) / (max_h as f64) > ar {
+        ((max_h as f64) * ar, max_h as f64)
+    } else {
+        (max_w as f64, (max_w as f64) / ar)
+    };
+    let base_w = ((fit_w / 2.0).floor() as i32 * 2).clamp(64, max_w);
+    let base_h = ((fit_h / 2.0).floor() as i32 * 2).clamp(64, max_h);
+
+    let mut best_w = base_w;
+    let mut best_h = base_h;
+    let mut best_err = (((best_w as f64) / (best_h as f64)) / ar - 1.0).abs();
+
+    if best_err > 0.0005 {
+        for dh in [0, -2, -4, -6] {
+            let h = (base_h + dh).clamp(64, max_h) & !1;
+            let w = (((h as f64) * ar / 2.0).round() as i32 * 2).clamp(64, max_w);
+            let err = (((w as f64) / (h as f64)) / ar - 1.0).abs();
+            if err + 0.0002 < best_err {
+                best_err = err;
+                best_w = w;
+                best_h = h;
+            }
+        }
+        for dw in [0, -2, -4, -6] {
+            let w = (base_w + dw).clamp(64, max_w) & !1;
+            let h = (((w as f64) / ar / 2.0).round() as i32 * 2).clamp(64, max_h);
+            let err = (((w as f64) / (h as f64)) / ar - 1.0).abs();
+            if err + 0.0002 < best_err {
+                best_err = err;
+                best_w = w;
+                best_h = h;
+            }
+        }
+    }
+
+    let x = box_x + (box_w - best_w) / 2;
+    let y = box_y + (box_h - best_h) / 2;
+    (x, y, best_w, best_h)
+}
+
 fn same_device_name(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
@@ -3108,5 +3171,28 @@ mod tests {
         assert_eq!(classify_bezel(0, 1788, 2560), DeviceBezel::IPad);
         assert_eq!(classify_bezel(0, 1680, 2560), DeviceBezel::IPad);
         assert_eq!(classify_bezel(0, 2266, 1488), DeviceBezel::IPad);
+    }
+
+    #[test]
+    fn exact_native_even_bounds_locks_output_ratio_and_even_pixels() {
+        for (nw, nh, vr_w, vr_h, ppp) in [
+            (1170u32, 2532u32, 450.3_f32, 974.6_f32, 1.0_f32),
+            (2560, 1184, 1424.0, 659.2, 1.25),
+            (1536, 2048, 560.0, 747.2, 1.25),
+            (2266, 1488, 920.0, 604.5, 1.5),
+        ] {
+            let vr = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(vr_w, vr_h));
+            let (_x, _y, w, h) = exact_native_even_bounds(100, 100, vr, ppp, nw, nh, false);
+            assert_eq!(w % 2, 0, "Output width must be even");
+            assert_eq!(h % 2, 0, "Output height must be even");
+            let native_ar = (nw as f64) / (nh as f64);
+            let out_ar = (w as f64) / (h as f64);
+            let rel_err = (out_ar / native_ar - 1.0).abs();
+            assert!(
+                rel_err < 0.002,
+                "Output {w}x{h} drifted {:.4}% from native {nw}x{nh}",
+                rel_err * 100.0
+            );
+        }
     }
 }

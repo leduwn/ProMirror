@@ -101,16 +101,27 @@ float sample_y_sharp(float2 uv) {
 
     float total_w = cw0 + cw1 + cw2 + cw3 + cw4;
     float y_bicubic = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
+    float y_min = min(min(s0, s1), min(min(s3, s4), s2));
+    float y_max = max(max(s0, s1), max(max(s3, s4), s2));
+    // Anti-ringing clamp prevents Catmull-Rom halos on thin HUD text.
+    y_bicubic = lerp(y_bicubic, clamp(y_bicubic, y_min, y_max), 0.80);
 
-    // Subtle luma micro-sharpening clamped to neighbor min/max (0 ringing halos).
+    // Contrast Adaptive Sharpening (CAS) clamped to neighbor min/max (0 ringing halos).
     if (sharpness > 0.001) {
-        float y_min = min(min(s0, s1), min(min(s3, s4), s2));
-        float y_max = max(max(s0, s1), max(max(s3, s4), s2));
         float y_avg = 0.25 * (s0 + s1 + s3 + s4);
-        float y_sharp = y_bicubic + (y_bicubic - y_avg) * sharpness;
+        float adaptive = saturate(1.0 - (y_max - y_min) * 0.65);
+        float y_sharp = y_bicubic + (y_bicubic - y_avg) * (sharpness * adaptive);
         return clamp(y_sharp, y_min, y_max);
     }
     return y_bicubic;
+}
+
+float2 sample_uv_sited(float2 uv) {
+    float2 inv_size = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 max_uv_c = max(uv_scale - inv_size, float2(0.0, 0.0));
+    // H.264 / MPEG-2 Left 4:2:0 chroma siting (-0.5 luma texel horizontally).
+    float2 c_uv = clamp(uv - float2(0.5 * inv_size.x, 0.0), float2(0.0, 0.0), max_uv_c);
+    return tex_uv.Sample(samp, c_uv);
 }
 
 void grade_yuv_bt709(inout float y_in, inout float2 uv_in) {
@@ -134,13 +145,18 @@ void grade_yuv_bt709(inout float y_in, inout float2 uv_in) {
         Y - 0.187324 * Cb - 0.468124 * Cr,
         Y + 1.8556 * Cb
     ));
-    rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
-    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    rgb = lerp(float3(luma, luma, luma), rgb, saturation);
-    rgb.r += warmth * 0.0028;
-    rgb.g += warmth * 0.0007;
-    rgb.b -= warmth * 0.0034;
-    rgb = saturate(rgb);
+    // Identical broadcast Color Grading formula as Output Window (`nv12_to_bgra_bt709.hlsl`).
+    if (abs(brightness) > 0.0005 || abs(contrast - 1.0) > 0.0005) {
+        rgb = saturate((rgb - 0.5) * contrast + 0.5 + brightness);
+    }
+    if (abs(saturation - 1.0) > 0.0005) {
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = saturate(lerp(float3(luma, luma, luma), rgb, saturation));
+    }
+    if (abs(warmth) > 0.05) {
+        float w = warmth / 100.0;
+        rgb = saturate(rgb * float3(1.0 + w * 0.22, 1.0 + w * 0.04, 1.0 - w * 0.24));
+    }
 
     // BT.709 RGB -> YCbCr
     float nY  =  0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
@@ -175,8 +191,8 @@ float4 ps_yuy2(VSOut inp) : SV_Target {
 
     float y0 = ok0 ? sample_y_sharp(suv0) : black_y();
     float y1 = ok1 ? sample_y_sharp(suv1) : black_y();
-    float2 uv0 = ok0 ? tex_uv.Sample(samp, suv0) : float2(128.0 / 255.0, 128.0 / 255.0);
-    float2 uv1 = ok1 ? tex_uv.Sample(samp, suv1) : float2(128.0 / 255.0, 128.0 / 255.0);
+    float2 uv0 = ok0 ? sample_uv_sited(suv0) : float2(128.0 / 255.0, 128.0 / 255.0);
+    float2 uv1 = ok1 ? sample_uv_sited(suv1) : float2(128.0 / 255.0, 128.0 / 255.0);
 
     if (ok0) grade_yuv_bt709(y0, uv0);
     if (ok1) grade_yuv_bt709(y1, uv1);
@@ -202,7 +218,7 @@ float ps_nv12_y(VSOut inp) : SV_Target {
         return black_y();
     }
     float yv = sample_y_sharp(suv);
-    float2 uvv = tex_uv.Sample(samp, suv);
+    float2 uvv = sample_uv_sited(suv);
     grade_yuv_bt709(yv, uvv);
     return yv;
 }
@@ -214,7 +230,7 @@ float2 ps_nv12_uv(VSOut inp) : SV_Target {
         return float2(128.0 / 255.0, 128.0 / 255.0);
     }
     float yv = tex_y.Sample(samp, suv);
-    float2 uvv = tex_uv.Sample(samp, suv);
+    float2 uvv = sample_uv_sited(suv);
     grade_yuv_bt709(yv, uvv);
     return uvv;
 }

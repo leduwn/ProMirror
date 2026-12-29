@@ -34,6 +34,9 @@ pub struct AppConfig {
     pub airplay_enabled: bool,
     /// 0 = 720P, 1 = 1080P, 4 = 2K (default)
     pub airplay_resolution: i32,
+    /// `true` = "Rực rỡ" (FrameColor=0, richer broadcast contrast & saturation),
+    /// `false` = "Tiêu chuẩn" (FrameColor=1, neutral 1:1 iPhone/iPad color).
+    pub vivid_color: bool,
     pub color_preset: ColorPreset,
     /// 0..=100 (50 = neutral)
     pub light_value: i32,
@@ -72,6 +75,7 @@ impl Default for AppConfig {
             airplay_name: format!("ProMirror[{pc}]"),
             airplay_enabled: true,
             airplay_resolution: 4,
+            vivid_color: false,
             color_preset: ColorPreset::Original,
             light_value: 50,
             saturation_value: 50,
@@ -135,6 +139,10 @@ impl AppConfig {
                     if let Ok(n) = val.parse::<i32>() {
                         cfg.airplay_resolution = n;
                     }
+                }
+                "FrameColor" => {
+                    // Original ApowerMirror convention: 0 = Bright/Vivid ("Rực rỡ"), 1 = Standard ("Tiêu chuẩn").
+                    cfg.vivid_color = val == "0" || val.eq_ignore_ascii_case("true");
                 }
                 "ColorPreset" => cfg.color_preset = ColorPreset::from_str(val),
                 "LightValue" => {
@@ -215,6 +223,7 @@ impl AppConfig {
             ("AirplaySvrName", self.airplay_name.clone()),
             ("AirplayEnabled", bool_str(self.airplay_enabled)),
             ("AirplayResolution", self.airplay_resolution.to_string()),
+            ("FrameColor", if self.vivid_color { "0" } else { "1" }.to_string()),
             ("ColorPreset", self.color_preset.as_str().to_string()),
             ("LightValue", self.light_value.to_string()),
             ("SaturationValue", self.saturation_value.to_string()),
@@ -289,9 +298,15 @@ impl AppConfig {
     }
 
     pub fn color_grading(&self) -> ColorGrading {
-        let brightness = ((self.light_value - 50).clamp(-50, 50) as f32) / 100.0;
-        let contrast = ((100 + (self.contrast_value - 50)).clamp(50, 150) as f32) / 100.0;
-        let saturation = ((100 + (self.saturation_value - 50) * 2).clamp(0, 200) as f32) / 100.0;
+        let mut brightness = ((self.light_value - 50).clamp(-50, 50) as f32) / 100.0;
+        let mut contrast = ((100 + (self.contrast_value - 50)).clamp(50, 150) as f32) / 100.0;
+        let mut saturation = ((100 + (self.saturation_value - 50) * 2).clamp(0, 200) as f32) / 100.0;
+        if self.vivid_color {
+            // "Rực rỡ" (Vivid): crisp broadcast punch applied identically on Output, Preview & VCam.
+            brightness = (brightness + 0.01).clamp(-0.5, 0.5);
+            contrast = (contrast * 1.07).clamp(0.5, 1.65);
+            saturation = (saturation * 1.16).clamp(0.0, 2.2);
+        }
         let warmth = self.warmth_value.clamp(-50, 50) as f32;
         let sharpness = (self.sharpness_value.clamp(0, 100) as f32) / 100.0;
         ColorGrading {
@@ -301,6 +316,37 @@ impl AppConfig {
             warmth,
             sharpness,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vivid_color_and_presets_produce_distinct_output_grading() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.vivid_color);
+        let std_cg = cfg.color_grading();
+        assert!((std_cg.brightness - 0.0).abs() < 1e-5);
+        assert!((std_cg.contrast - 1.0).abs() < 1e-5);
+        assert!((std_cg.saturation - 1.0).abs() < 1e-5);
+
+        cfg.vivid_color = true;
+        let vivid_cg = cfg.color_grading();
+        assert!(vivid_cg.contrast > std_cg.contrast + 0.05);
+        assert!(vivid_cg.saturation > std_cg.saturation + 0.10);
+
+        cfg.vivid_color = false;
+        cfg.apply_preset(ColorPreset::PubgMobile);
+        let pubg = cfg.color_grading();
+        assert!(pubg.saturation > 1.3);
+        assert!(pubg.sharpness > 0.2);
+
+        cfg.apply_preset(ColorPreset::EyeCare);
+        let eye = cfg.color_grading();
+        assert!(eye.warmth > 10.0);
+        assert!(eye.saturation < 0.9);
     }
 }
 
