@@ -19,6 +19,34 @@ use windows::Win32::Media::MediaFoundation::{
     MFSTARTUP_NOSOCKET,
 };
 
+/// Lets a thread issue a whole draw on the shared immediate context without another thread
+/// changing the pipeline state halfway. Single calls need no gate: the device is
+/// multithread-protected.
+pub struct GpuGate(Option<ID3D11Multithread>);
+
+impl GpuGate {
+    pub fn new(device: &ID3D11Device) -> Self {
+        Self(device.cast().ok())
+    }
+
+    pub fn enter(&self) -> GpuGateGuard<'_> {
+        if let Some(mt) = &self.0 {
+            unsafe { mt.Enter() };
+        }
+        GpuGateGuard(self.0.as_ref())
+    }
+}
+
+pub struct GpuGateGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl Drop for GpuGateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mt) = self.0 {
+            unsafe { mt.Leave() };
+        }
+    }
+}
+
 // D3D11_DECODER_PROFILE_H264_VLD_NOFGT = {1B81BE68-A0C7-11D3-B984-00C04F2E73C5}
 const D3D11_DECODER_PROFILE_H264_VLD_NOFGT: GUID =
     GUID::from_u128(0x1B81BE68_A0C7_11D3_B984_00C04F2E73C5);
@@ -68,7 +96,26 @@ pub struct D3d11Context {
     mf_started: bool,
 }
 
+// The device, factory and MF device manager are free-threaded, and the immediate context is
+// multithread-protected.
+unsafe impl Send for D3d11Context {}
+unsafe impl Sync for D3d11Context {}
+
 impl D3d11Context {
+    /// The driver was reset, updated or removed, and nothing made from this device works again.
+    pub fn is_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// How many presented frames may wait for the GPU. The limit covers every window that shares
+    /// the device, so one frame per window is the smallest value that does not make one window
+    /// wait for another.
+    pub fn set_frames_in_flight(&self, frames: u32) {
+        if let Ok(dxgi) = self.device.cast::<IDXGIDevice1>() {
+            let _ = unsafe { dxgi.SetMaximumFrameLatency(frames.clamp(1, 16)) };
+        }
+    }
+
     /// Human-friendly hardware decode engine label (e.g., `"NVIDIA NVDEC"`, `"AMD VCN"`, `"Intel QuickSync"`).
     pub fn hw_engine_name(&self) -> &'static str {
         if !self.is_hardware || !self.hw_h264_vld {
@@ -170,6 +217,7 @@ impl D3d11Context {
 
             // Maximize DXGI GPU responsiveness on BOTH discrete GPUs (NVIDIA/AMD) and iGPUs:
             // - SetMaximumFrameLatency(1): keeps GPU command queue ultra-tight (lowest latency).
+            //   Programs with several windows raise it through `set_frames_in_flight`.
             // - SetGPUThreadPriority(7): highest DXGI GPU scheduling priority so OBS / TikTok Studio
             //   / games sharing the same GPU cannot preempt ProMirror's 60fps decode & render!
             if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {

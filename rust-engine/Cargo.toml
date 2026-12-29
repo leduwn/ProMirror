@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/promirror-core",
     "crates/promirror-ipc",
     "crates/promirror-airplay",
     "crates/promirror-usb-ios",
@@ -13,6 +14,7 @@ members = [
     "crates/promirror-app",
 ]
 default-members = [
+    "crates/promirror-core",
     "crates/promirror-ipc",
     "crates/promirror-airplay",
     "crates/promirror-usb-ios",
@@ -37,6 +39,9 @@ windows = { version = "0.58", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Power",
     "Win32_System_Memory",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
@@ -56,6 +61,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",

@@ -54,6 +54,8 @@ pub struct AppConfig {
     pub borderless_video: bool,
     pub auto_fullscreen: bool,
     pub fullscreen_stretch: bool,
+    /// Show video without the extra copy that window capture in OBS and TikTok relies on.
+    pub low_latency_display: bool,
     pub output_dir: PathBuf,
     pub screenshot_png: bool,
 }
@@ -84,6 +86,7 @@ impl Default for AppConfig {
             borderless_video: false,
             auto_fullscreen: false,
             fullscreen_stretch: false,
+            low_latency_display: false,
             output_dir: docs,
             screenshot_png: true,
         }
@@ -164,6 +167,7 @@ impl AppConfig {
                 "AdapterGarbWindow" => cfg.borderless_video = parse_bool(val, false),
                 "AutoFullscreen" => cfg.auto_fullscreen = parse_bool(val, false),
                 "FullscreenForceShow" => cfg.fullscreen_stretch = parse_bool(val, false),
+                "LowLatencyDisplay" => cfg.low_latency_display = parse_bool(val, false),
                 "OutputDir" if !val.is_empty() => cfg.output_dir = PathBuf::from(val),
                 "OutputImageFileFormat" => cfg.screenshot_png = !val.eq_ignore_ascii_case("JPG"),
                 "AudioMuted" => cfg.audio_muted = parse_bool(val, false),
@@ -222,6 +226,7 @@ impl AppConfig {
             ("AdapterGarbWindow", bool_str(self.borderless_video)),
             ("AutoFullscreen", bool_str(self.auto_fullscreen)),
             ("FullscreenForceShow", bool_str(self.fullscreen_stretch)),
+            ("LowLatencyDisplay", bool_str(self.low_latency_display)),
             ("OutputDir", self.output_dir.to_string_lossy().to_string()),
             (
                 "OutputImageFileFormat",

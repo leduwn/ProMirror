@@ -5,12 +5,13 @@
 //! event/timing ports, Phase 2 video stream 110, Phase 3 audio stream 96 with AES-128-CBC),
 //! and structured event emission ready to plug directly into `promirror-app`'s D3D11VA & WASAPI.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::crypto::{
     FairPlayError, FairPlayProvider, MirrorVideoCipher, RaopAudioCipher, ServerIdentity,
@@ -27,7 +28,7 @@ use crate::plist_codec::{
     ServerInfoConfig,
 };
 use crate::rtp_audio::{
-    build_ntp_timing_response, build_rtcp_retransmit_request, now_ntp_timestamp,
+    build_ntp_timing_request, build_ntp_timing_response, build_rtcp_retransmit_request, now_ntp_timestamp,
     parse_rtcp_retransmit_response, parse_rtp_audio, parse_set_parameter_volume, AudioCodec,
     OrderedAudioPacket, RtpReorderBuffer,
 };
@@ -97,9 +98,39 @@ pub enum AirPlayEvent {
     },
     ClientDisconnected {
         session_id: u64,
+        /// The phone said it was done, rather than just disappearing.
+        by_phone: bool,
         reason: String,
     },
 }
+
+/// Events a slow reader may leave waiting. Beyond that the sockets hold the data back, which
+/// makes the phone slow down.
+const EVENT_BACKLOG: usize = 256;
+const TIMING_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+struct EventSender {
+    tx: mpsc::SyncSender<AirPlayEvent>,
+    server_stop: Arc<AtomicBool>,
+}
+
+impl EventSender {
+    /// Waits for room, unless the server is being stopped or nobody is reading any more.
+    fn send(&self, event: AirPlayEvent) {
+        let mut event = event;
+        while let Err(mpsc::TrySendError::Full(unsent)) = self.tx.try_send(event) {
+            if self.server_stop.load(Ordering::Acquire) {
+                return;
+            }
+            event = unsent;
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Control connections of the running sessions.
+type Connections = Arc<Mutex<HashMap<u64, TcpStream>>>;
 
 #[derive(Clone)]
 pub struct AirPlayServerConfig {
@@ -140,6 +171,7 @@ pub struct AirPlayServer {
     stop_flag: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     advertiser: Option<AirPlayAdvertiser>,
+    connections: Connections,
 }
 
 impl AirPlayServer {
@@ -187,15 +219,18 @@ impl AirPlayServer {
             None
         };
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(EVENT_BACKLOG);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let tx = EventSender { tx, server_stop: stop_flag.clone() };
         let stop_clone = stop_flag.clone();
+        let connections = Connections::default();
+        let accepted = connections.clone();
         let next_session_id = Arc::new(AtomicU64::new(1));
 
         let accept_thread = thread::Builder::new()
             .name("promirror-airplay-accept".into())
             .spawn(move || {
-                accept_loop(listener, config, fairplay, tx, stop_clone, next_session_id);
+                accept_loop(listener, config, fairplay, tx, stop_clone, next_session_id, accepted);
             })?;
 
         Ok((
@@ -204,6 +239,7 @@ impl AirPlayServer {
                 stop_flag,
                 accept_thread: Some(accept_thread),
                 advertiser,
+                connections,
             },
             rx,
         ))
@@ -215,6 +251,13 @@ impl AirPlayServer {
 
     pub fn advertiser_backend(&self) -> Option<&'static str> {
         self.advertiser.as_ref().map(AirPlayAdvertiser::backend_name)
+    }
+
+    /// Hangs up on one phone. Its `ClientDisconnected` event follows.
+    pub fn disconnect(&self, session_id: u64) {
+        if let Some(stream) = self.connections.lock().unwrap().get(&session_id) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -236,9 +279,10 @@ fn accept_loop(
     listener: TcpListener,
     config: AirPlayServerConfig,
     fairplay: Arc<Mutex<dyn FairPlayProvider>>,
-    tx: mpsc::Sender<AirPlayEvent>,
+    tx: EventSender,
     stop_flag: Arc<AtomicBool>,
     next_session_id: Arc<AtomicU64>,
+    connections: Connections,
 ) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
@@ -252,10 +296,17 @@ fn accept_loop(
                 let fp = fairplay.clone();
                 let ev_tx = tx.clone();
                 let stop = stop_flag.clone();
+                // Accepted sockets inherit the listener's non-blocking mode.
+                let _ = stream.set_nonblocking(false);
+                let open = connections.clone();
+                if let Ok(handle) = stream.try_clone() {
+                    open.lock().unwrap().insert(sid, handle);
+                }
                 if let Ok(h) = thread::Builder::new()
                     .name(format!("promirror-airplay-cli-{sid}"))
                     .spawn(move || {
                         handle_client_session(sid, stream, peer_addr, cfg, fp, ev_tx, stop);
+                        open.lock().unwrap().remove(&sid);
                     })
                 {
                     workers.push(h);
@@ -314,7 +365,8 @@ struct SessionMediaState {
     timing_worker: Option<SubWorker>,
     video_worker: Option<SubWorker>,
     audio_worker: Option<SubWorker>,
-    _audio_control_sock: Option<UdpSocket>,
+    /// Set by `FLUSH`: the audio sequence starts over.
+    audio_flush: Arc<AtomicBool>,
 }
 
 impl SessionMediaState {
@@ -322,6 +374,7 @@ impl SessionMediaState {
         &mut self,
         session_id: u64,
         bind_ip: &str,
+        phone_timing: Option<SocketAddr>,
         server_stop: &Arc<AtomicBool>,
     ) -> std::io::Result<(u16, u16)> {
         if self.event_worker.is_none() {
@@ -347,7 +400,7 @@ impl SessionMediaState {
             let srv_stop = server_stop.clone();
             let h = thread::Builder::new()
                 .name(format!("promirror-airplay-ntp-{session_id}"))
-                .spawn(move || ntp_timing_worker(timing_sock, s_bg, srv_stop))
+                .spawn(move || ntp_timing_worker(timing_sock, phone_timing, s_bg, srv_stop))
                 .ok();
             self.timing_worker = Some(SubWorker { stop, handle: h });
         }
@@ -360,7 +413,7 @@ impl SessionMediaState {
         session_id: u64,
         bind_ip: &str,
         cipher: Option<MirrorVideoCipher>,
-        tx: &mpsc::Sender<AirPlayEvent>,
+        tx: &EventSender,
         server_stop: &Arc<AtomicBool>,
     ) -> std::io::Result<u16> {
         self.stop_video_stream();
@@ -395,7 +448,7 @@ impl SessionMediaState {
         codec: AudioCodec,
         client_control_port: Option<u16>,
         cipher: Option<RaopAudioCipher>,
-        tx: &mpsc::Sender<AirPlayEvent>,
+        tx: &EventSender,
         server_stop: &Arc<AtomicBool>,
     ) -> std::io::Result<(u16, u16)> {
         self.stop_audio_stream();
@@ -415,12 +468,12 @@ impl SessionMediaState {
 
         self.audio_port = data_port;
         self.audio_control_port = ctrl_port;
-        self._audio_control_sock = None;
 
         let stop = Arc::new(AtomicBool::new(false));
         let s_bg = stop.clone();
         let srv_stop = server_stop.clone();
         let a_tx = tx.clone();
+        let flush = self.audio_flush.clone();
         let h = thread::Builder::new()
             .name(format!("promirror-airplay-aud-{session_id}"))
             .spawn(move || {
@@ -431,6 +484,7 @@ impl SessionMediaState {
                     client_control_port,
                     codec,
                     cipher,
+                    flush,
                     a_tx,
                     s_bg,
                     srv_stop,
@@ -445,7 +499,6 @@ impl SessionMediaState {
         if let Some(mut w) = self.audio_worker.take() {
             w.shutdown();
         }
-        self._audio_control_sock = None;
         self.audio_port = 0;
         self.audio_control_port = 0;
     }
@@ -468,14 +521,17 @@ fn handle_client_session(
     peer_addr: SocketAddr,
     config: AirPlayServerConfig,
     fairplay: Arc<Mutex<dyn FairPlayProvider>>,
-    tx: mpsc::Sender<AirPlayEvent>,
+    tx: EventSender,
     server_stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
+    // Keep-alives end the session of a phone that has left the network.
+    #[cfg(windows)]
+    tune_low_latency_tcp(&stream);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let _ = tx.send(AirPlayEvent::ClientConnected {
+    tx.send(AirPlayEvent::ClientConnected {
         session_id,
         peer_addr,
     });
@@ -486,6 +542,7 @@ fn handle_client_session(
     let mut media = SessionMediaState::default();
     let mut state = SessionState::SignalingConnected;
     let mut disconnect_reason = "client closed connection".to_string();
+    let mut by_phone = false;
 
     'session: while !server_stop.load(Ordering::Acquire) {
         match stream.read(&mut tmp) {
@@ -522,6 +579,7 @@ fn handle_client_session(
 
                     let (resp, should_close) = dispatch_request(
                         session_id,
+                        peer_addr,
                         proto,
                         cseq,
                         &req.method,
@@ -544,6 +602,7 @@ fn handle_client_session(
 
                     if should_close {
                         disconnect_reason = "TEARDOWN".to_string();
+                        by_phone = true;
                         break 'session;
                     }
                 }
@@ -552,8 +611,9 @@ fn handle_client_session(
     }
 
     media.shutdown_all();
-    let _ = tx.send(AirPlayEvent::ClientDisconnected {
+    tx.send(AirPlayEvent::ClientDisconnected {
         session_id,
+        by_phone,
         reason: disconnect_reason,
     });
 }
@@ -561,6 +621,7 @@ fn handle_client_session(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     session_id: u64,
+    peer_addr: SocketAddr,
     proto: &str,
     cseq: Option<&str>,
     method: &str,
@@ -569,7 +630,7 @@ fn dispatch_request(
     config: &AirPlayServerConfig,
     crypto: &mut SessionCrypto,
     fairplay: &Arc<Mutex<dyn FairPlayProvider>>,
-    tx: &mpsc::Sender<AirPlayEvent>,
+    tx: &EventSender,
     server_stop: &Arc<AtomicBool>,
     media: &mut SessionMediaState,
     state: &mut SessionState,
@@ -647,7 +708,7 @@ fn dispatch_request(
             Ok(resp_body) => {
                 if crypto.is_paired() {
                     *state = SessionState::Paired;
-                    let _ = tx.send(AirPlayEvent::Paired { session_id });
+                    tx.send(AirPlayEvent::Paired { session_id });
                 }
                 let ct = if resp_body.is_empty() {
                     None
@@ -681,7 +742,7 @@ fn dispatch_request(
                     false,
                 ),
                 Err(FairPlayError::BlockedProtectedAuthentication { header }) => {
-                    let _ = tx.send(AirPlayEvent::FairPlayBlocked {
+                    tx.send(AirPlayEvent::FairPlayBlocked {
                         session_id,
                         major_version: header.major_version,
                         minor_version: header.minor_version,
@@ -706,7 +767,7 @@ fn dispatch_request(
                 || parsed.model.is_some()
                 || parsed.device_id.is_some()
             {
-                let _ = tx.send(AirPlayEvent::DeviceInfo {
+                tx.send(AirPlayEvent::DeviceInfo {
                     session_id,
                     name: parsed.device_name.clone(),
                     model: parsed.model.clone(),
@@ -734,8 +795,9 @@ fn dispatch_request(
             }
 
             let bind_ip = config.bind_ip.as_str();
+            let phone_timing = parsed.timing_port.map(|port| SocketAddr::new(peer_addr.ip(), port));
             let Ok((event_port, timing_port)) =
-                media.ensure_event_and_timing(session_id, bind_ip, server_stop)
+                media.ensure_event_and_timing(session_id, bind_ip, phone_timing, server_stop)
             else {
                 return (
                     build_response(proto, 500, "Internal Server Error", cseq, None, &[], &[]),
@@ -825,7 +887,7 @@ fn dispatch_request(
             }
 
             *state = SessionState::SetupComplete;
-            let _ = tx.send(AirPlayEvent::StreamSetup {
+            tx.send(AirPlayEvent::StreamSetup {
                 session_id,
                 video_port: media.video_port,
                 audio_port: media.audio_port,
@@ -833,8 +895,8 @@ fn dispatch_request(
             });
 
             let resp_bplist = match (started_video_port, started_audio_ports) {
-                (Some(vp), Some((ap, _cp))) => {
-                    build_setup_response_bplist(vp, Some(ap), timing_port, event_port)
+                (Some(vp), Some(audio_ports)) => {
+                    build_setup_response_bplist(vp, Some(audio_ports), timing_port, event_port)
                         .unwrap_or_default()
                 }
                 (Some(vp), None) => {
@@ -881,7 +943,7 @@ fn dispatch_request(
 
         ("SET_PARAMETER", _) => {
             if let Some(vol) = parse_set_parameter_volume(body) {
-                let _ = tx.send(AirPlayEvent::VolumeChanged {
+                tx.send(AirPlayEvent::VolumeChanged {
                     session_id,
                     volume_db: vol,
                 });
@@ -889,7 +951,12 @@ fn dispatch_request(
             (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
         }
 
-        ("POST", "/feedback") | ("GET_PARAMETER", _) | ("FLUSH", _) => {
+        ("FLUSH", _) => {
+            media.audio_flush.store(true, Ordering::Release);
+            (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
+        }
+
+        ("POST", "/feedback") | ("GET_PARAMETER", _) => {
             (build_response(proto, 200, "OK", cseq, None, &[], &[]), false)
         }
 
@@ -933,6 +1000,8 @@ fn event_channel_worker(
             Err(_) => return,
         }
     };
+    // On Windows an accepted socket inherits the listener's non-blocking mode.
+    let _ = sock.set_nonblocking(false);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
@@ -946,26 +1015,38 @@ fn event_channel_worker(
     }
 }
 
-/// Responds to 32-byte AirPlay UDP NTP Timing requests (`0x80 0xD2` -> `0x80 0xD3`).
+/// Keeps the phone's clock exchange going: asks its timing port for the time, as an AirPlay
+/// receiver does, and answers requests (`0x80 0xD2` -> `0x80 0xD3`) that come our way. Frames
+/// are shown as they arrive, so the phone's replies need no evaluation.
 fn ntp_timing_worker(
     sock: UdpSocket,
+    phone: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
     let mut buf = [0u8; 128];
+    let mut last_request: Option<Instant> = None;
     while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
+        if let Some(phone) = phone {
+            if last_request.is_none_or(|at| at.elapsed() >= TIMING_INTERVAL) {
+                last_request = Some(Instant::now());
+                let _ = sock.send_to(&build_ntp_timing_request(now_ntp_timestamp()), phone);
+            }
+        }
         match sock.recv_from(&mut buf) {
             Ok((n, peer)) if n >= 32 => {
                 let recv_ntp = now_ntp_timestamp();
-                let send_ntp = now_ntp_timestamp();
-                if let Some(resp) = build_ntp_timing_response(&buf[..n], recv_ntp, send_ntp) {
+                if let Some(resp) =
+                    build_ntp_timing_response(&buf[..n], recv_ntp, now_ntp_timestamp())
+                {
                     let _ = sock.send_to(&resp, peer);
                 }
             }
             Ok(_) => {}
             Err(ref e)
                 if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {}
-            Err(_) => break,
+            // Windows reports a phone whose port is closed for a moment as an error here.
+            Err(_) => thread::sleep(Duration::from_millis(80)),
         }
     }
 }
@@ -1091,7 +1172,7 @@ fn mirror_video_worker(
     session_id: u64,
     listener: TcpListener,
     mut cipher: Option<MirrorVideoCipher>,
-    tx: mpsc::Sender<AirPlayEvent>,
+    tx: EventSender,
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
@@ -1111,6 +1192,7 @@ fn mirror_video_worker(
         }
     };
 
+    let _ = sock.set_nonblocking(false);
     let _ = sock.set_nodelay(true);
     #[cfg(windows)]
     tune_low_latency_tcp(&sock);
@@ -1141,7 +1223,7 @@ fn mirror_video_worker(
                     MirrorPayloadType::CodecConfigAvcc => {
                         if let Ok((annex_b, lsz)) = avcc_config_to_annex_b(payload) {
                             nalu_len_size = lsz;
-                            let _ = tx.send(AirPlayEvent::VideoConfig {
+                            tx.send(AirPlayEvent::VideoConfig {
                                 session_id,
                                 annex_b_sps_pps: annex_b,
                                 width_source: header.width_source,
@@ -1157,7 +1239,7 @@ fn mirror_video_worker(
                             .is_ok()
                             && !annex_b_scratch.is_empty()
                         {
-                            let _ = tx.send(AirPlayEvent::VideoFrame {
+                            tx.send(AirPlayEvent::VideoFrame {
                                 session_id,
                                 annex_b_nalus: annex_b_scratch.clone(),
                                 ntp_timestamp: header.ntp_timestamp,
@@ -1181,7 +1263,8 @@ fn raop_audio_worker(
     client_control_port: Option<u16>,
     expected_codec: AudioCodec,
     cipher: Option<RaopAudioCipher>,
-    tx: mpsc::Sender<AirPlayEvent>,
+    flush: Arc<AtomicBool>,
+    tx: EventSender,
     stop: Arc<AtomicBool>,
     server_stop: Arc<AtomicBool>,
 ) {
@@ -1217,7 +1300,7 @@ fn raop_audio_worker(
                 let _ = cs.send_to(&req, dest);
             }
             for pkt in ready {
-                let _ = tx.send(AirPlayEvent::AudioPacket {
+                tx.send(AirPlayEvent::AudioPacket {
                     session_id,
                     sequence_number: pkt.sequence_number,
                     timestamp: pkt.timestamp,
@@ -1229,6 +1312,9 @@ fn raop_audio_worker(
     };
 
     while !stop.load(Ordering::Acquire) && !server_stop.load(Ordering::Acquire) {
+        if flush.swap(false, Ordering::AcqRel) {
+            reorder.reset();
+        }
         // First drain any retransmitted RTP packets arriving on the RAOP control port (`0x80 0xD6`).
         if let Some(cs) = ctrl_sock.as_ref() {
             while let Ok((cn, cpeer)) = cs.recv_from(&mut ctrl_buf) {

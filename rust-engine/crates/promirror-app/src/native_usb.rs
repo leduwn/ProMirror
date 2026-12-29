@@ -22,9 +22,10 @@ use promirror_usb_ios::session::{CmioConfig, CmioEvent, CmioSession};
 use winit::event_loop::EventLoopProxy;
 
 use crate::bridge_client::BridgeEvent;
-use crate::decode_pool::{AppWakeEvent, DirectDecodeSpawner};
+use crate::decode_pool::DirectDecodeSpawner;
+use crate::frames::AppWakeEvent;
 
-/// High stream ID range reserved for Pure-Rust native USB streams (never collides with AirPlay IDs 1..9999).
+/// Stream IDs 10000..20000 belong to native USB. The bridge numbers its own from 100000.
 static NEXT_NATIVE_USB_STREAM_ID: AtomicU32 = AtomicU32::new(10_000);
 
 #[derive(Debug, Clone, Copy)]
@@ -93,7 +94,7 @@ impl Drop for NativeUsbHost {
 
 fn emit(tx: &mpsc::Sender<BridgeEvent>, proxy: &EventLoopProxy<AppWakeEvent>, ev: BridgeEvent) {
     if tx.send(ev).is_ok() {
-        let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
+        let _ = proxy.send_event(AppWakeEvent::Bridge);
     }
 }
 
@@ -290,7 +291,7 @@ fn native_usb_worker(
         emit(&ev_tx, &proxy, BridgeEvent::UsbState { code: 6 });
 
         let stream_id = NEXT_NATIVE_USB_STREAM_ID.fetch_add(1, Ordering::Relaxed);
-        let Some(mut decode_stream) = spawner.open_stream(stream_id) else {
+        let Some(mut decode_stream) = spawner.open_stream(stream_id, true) else {
             tracing::error!("failed to open DirectVideoStream for native USB");
             thread::sleep(Duration::from_secs(1));
             continue;
@@ -302,6 +303,7 @@ fn native_usb_worker(
             BridgeEvent::StreamOpen {
                 stream_id,
                 via_usb: true,
+                session: None,
             },
         );
         emit(
@@ -456,7 +458,12 @@ fn native_usb_worker(
                                 channels,
                                 ..
                             } => {
-                                audio_ctrl.push_direct_pcm(sample_rate, channels as u32, pcm_bytes);
+                                audio_ctrl.push_direct_pcm(
+                                    stream_id,
+                                    sample_rate,
+                                    channels as u32,
+                                    pcm_bytes,
+                                );
                             }
                             CmioEvent::AudioFormatChanged(_) => {}
                             CmioEvent::DeviceStopped => {

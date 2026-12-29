@@ -204,10 +204,14 @@ impl ShmRingProducer {
         })
     }
 
+    /// Attaches to a ring the consumer already created. The shutdown mark a previous producer
+    /// left behind is cleared, so a restarted bridge is not mistaken for a finished one.
     pub fn open(shm_name: &str, event_name: &str, magic: u32) -> io::Result<Self> {
-        Ok(Self {
-            inner: SharedMapping::open(shm_name, event_name, magic)?,
-        })
+        let inner = SharedMapping::open(shm_name, event_name, magic)?;
+        unsafe {
+            (*(inner.view.Value as *mut RingHeader)).flags = FLAG_ACTIVE;
+        }
+        Ok(Self { inner })
     }
 
     #[inline]

@@ -1,2 +1,2 @@
-pub mod resampler;
+pub mod output;
 pub mod wasapi;

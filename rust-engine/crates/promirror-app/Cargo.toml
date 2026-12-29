@@ -8,6 +8,7 @@ name = "ProMirror-Rust"
 path = "src/main.rs"
 
 [dependencies]
+promirror-core = { path = "../promirror-core" }
 promirror-ipc = { path = "../promirror-ipc" }
 promirror-media = { path = "../promirror-media" }
 promirror-audio = { path = "../promirror-audio" }

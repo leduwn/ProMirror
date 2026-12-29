@@ -19,18 +19,25 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use promirror_core::rotating_log::{log_dir, LogSink};
 use promirror_ipc::control::SharedControlBlock;
 use promirror_ipc::protocol::*;
 use promirror_ipc::ring::ShmRingProducer;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Diagnostics::Debug::{
+    SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS,
+    SEM_NOGPFAULTERRORBOX,
+};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetProcAddress, LoadLibraryW, SetDllDirectoryW,
 };
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, PeekMessageW, TranslateMessage, HWND_MESSAGE, MSG,
     PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -38,6 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::abi::*;
 
+static LOG: OnceLock<LogSink> = OnceLock::new();
+static CRASHED: AtomicBool = AtomicBool::new(false);
+static CRASH_GUARD: OnceLock<thread::Thread> = OnceLock::new();
 static CONTROL: OnceLock<SharedControlBlock> = OnceLock::new();
 static STDOUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TARGET_PIXEL: AtomicI32 = AtomicI32::new(WindowPixel::Type2k as i32);
@@ -341,25 +351,82 @@ fn load_symbol<T>(module: HMODULE, name: &[u8]) -> Option<T> {
     }
 }
 
-enum BridgeCmd {
-    DisconnectAirplay(Option<u64>),
-    SetQuality(i32),
-    RestartAirplay(String),
-    RestartUsb,
-    CheckUsbDriver,
-    AudioFocus(u32),
-    Quit,
-}
-
-fn main() {
+/// Logs to a size-capped file and makes a crash end the process at once with a trace of where it
+/// happened. The app restarts the bridge when it exits, so it must not linger behind an error box.
+fn init_diagnostics() {
+    let sink = LOG.get_or_init(|| LogSink::open(log_dir().join("bridge.log"), 4 * 1024 * 1024));
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(|| LOG.get().unwrap().clone())
         .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    std::panic::set_hook(Box::new(move |info| {
+        sink.line(&format!("PANIC {info}"));
+        sink.flush();
+    }));
+    // Logging a crash can itself hang if the crashed thread held the heap lock.
+    if let Ok(guard) = thread::Builder::new().name("crash-guard".into()).spawn(|| {
+        while !CRASHED.load(Ordering::Acquire) {
+            thread::park();
+        }
+        thread::sleep(Duration::from_secs(1));
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 3);
+        }
+    }) {
+        let _ = CRASH_GUARD.set(guard.thread().clone());
+    }
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetUnhandledExceptionFilter(Some(on_crash));
+    }
+    tracing::info!(pid = std::process::id(), version = env!("CARGO_PKG_VERSION"), "bridge starting");
+}
+
+unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
+    CRASHED.store(true, Ordering::Release);
+    if let Some(guard) = CRASH_GUARD.get() {
+        guard.unpark();
+    }
+    if let (Some(record), Some(sink)) = (
+        info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()),
+        LOG.get(),
+    ) {
+        let addr = record.ExceptionAddress as usize;
+        let module = ["libshairplay-1.dll", "libairplay.dll", "libwxaus.dll", "WXMedia.dll"]
+            .iter()
+            .filter_map(|m| {
+                let name = format!("{m}\0");
+                let base = GetModuleHandleA(PCSTR(name.as_ptr())).ok()?.0 as usize;
+                (addr >= base).then_some((addr - base, *m))
+            })
+            .min();
+        sink.line(&format!(
+            "CRASH code=0x{:08X} at 0x{addr:08X}, nearest module {module:X?}",
+            record.ExceptionCode.0
+        ));
+        sink.flush();
+    }
+    1 // EXCEPTION_EXECUTE_HANDLER: end the process.
+}
+
+enum BridgeCmd {
+    DisconnectAirplay(Option<u64>),
+    RequestKeyframe(u64),
+    SetQuality(i32),
+    RestartAirplay(String),
+    RestartUsb,
+    CheckUsbDriver,
+    /// The session whose phone should be heard.
+    AudioFocus(u64),
+    Quit,
+}
+
+fn main() {
+    init_diagnostics();
 
     let mut session = String::from("pm_v2");
     let mut native_dir_arg: Option<String> = None;
@@ -399,6 +466,12 @@ fn main() {
             "--host-pid" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) {
                     host_pid = v;
+                }
+            }
+            "--id-base" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) {
+                    media_hooks::set_id_base(v);
+                    shairplay_host::set_id_base(v);
                 }
             }
             "--quality" => {
@@ -462,8 +535,12 @@ fn main() {
                     let id = id_s.trim().parse::<u64>().ok();
                     let _ = cmd_tx.send(BridgeCmd::DisconnectAirplay(id));
                 } else if let Some(a_s) = t.strip_prefix("audio_focus:") {
-                    if let Ok(aid) = a_s.trim().parse::<u32>() {
-                        let _ = cmd_tx.send(BridgeCmd::AudioFocus(aid));
+                    if let Ok(id) = a_s.trim().parse::<u64>() {
+                        let _ = cmd_tx.send(BridgeCmd::AudioFocus(id));
+                    }
+                } else if let Some(id_s) = t.strip_prefix("keyframe:") {
+                    if let Ok(id) = id_s.trim().parse::<u64>() {
+                        let _ = cmd_tx.send(BridgeCmd::RequestKeyframe(id));
                     }
                 } else if let Some(q) = t.strip_prefix("quality:") {
                     if let Ok(v) = q.trim().parse::<i32>() {
@@ -523,32 +600,14 @@ fn main() {
         let mut fn_set_refresh: Option<FnSetRefreshTime> = None;
         let mut fn_set_fixed: Option<FnSetVideoRenderFixed> = None;
 
+        let use_direct = enable_airplay
+            && !legacy_airplay
+            && native_dir.join("libshairplay-1.dll").is_file();
+        let mut last_start_attempt = Instant::now();
         if enable_airplay {
-            let use_direct = !legacy_airplay && native_dir.join("libshairplay-1.dll").is_file();
             if use_direct {
-                let uid = stable_airplay_uid(&server_name);
-                match shairplay_host::DirectShairplayHost::start(
-                    &native_dir,
-                    &server_name,
-                    port.clamp(1024, 65000) as u16,
-                    uid,
-                ) {
-                    Ok(host) => {
-                        airplay_started = true;
-                        direct_host = Some(host);
-                        emit_event(&format!(
-                            r#"{{"ev":"airplay_status","ok":true,"code":0,"name":"{}"}}"#,
-                            json_escape(&server_name)
-                        ));
-                    }
-                    Err(e) => {
-                        tracing::error!(%e, "DirectShairplayHost failed to start");
-                        emit_event(&format!(
-                            r#"{{"ev":"airplay_status","ok":false,"code":-11,"name":"{}"}}"#,
-                            json_escape(&server_name)
-                        ));
-                    }
-                }
+                direct_host = start_direct_host(&native_dir, &server_name, port, true);
+                airplay_started = direct_host.is_some();
             } else {
                 let airplay_w = to_wide_null(&native_dir.join("libairplay.dll").to_string_lossy());
                 if let Ok(h_airplay) = LoadLibraryW(PCWSTR(airplay_w.as_ptr())) {
@@ -652,6 +711,14 @@ fn main() {
 
         let mut msg = MSG::default();
         while !STOP_REQUESTED.load(Ordering::Relaxed) {
+            if let Some(host) = direct_host.as_mut() {
+                host.maintain();
+            } else if use_direct && last_start_attempt.elapsed() > Duration::from_secs(5) {
+                // Right after boot the Bonjour service or the network may not be up yet.
+                direct_host = start_direct_host(&native_dir, &server_name, port, false);
+                airplay_started = direct_host.is_some();
+                last_start_attempt = Instant::now();
+            }
             if let Some(h) = host_handle {
                 if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
                     break;
@@ -689,8 +756,16 @@ fn main() {
                             }
                         }
                     }
-                    BridgeCmd::AudioFocus(aid) => {
-                        media_hooks::set_audio_focus(aid);
+                    BridgeCmd::AudioFocus(id) => {
+                        // A session that has just ended leaves the earlier choice in place.
+                        if let Some(ip) = direct_host.as_ref().and_then(|h| h.session_ip(id)) {
+                            media_hooks::set_audio_focus(ip);
+                        }
+                    }
+                    BridgeCmd::RequestKeyframe(id) => {
+                        if let Some(host) = &direct_host {
+                            host.request_keyframe(id);
+                        }
                     }
                     BridgeCmd::SetQuality(q) => {
                         TARGET_PIXEL.store(q, Ordering::Relaxed);
@@ -719,34 +794,13 @@ fn main() {
                         if !new_name.is_empty() {
                             server_name = new_name;
                         }
-                        if direct_host.is_some() {
+                        if use_direct {
                             if let Some(h) = direct_host.take() {
                                 h.shutdown();
                             }
-                            let uid = deterministic_guid_31(&server_name);
-                            match shairplay_host::DirectShairplayHost::start(
-                                &native_dir,
-                                &server_name,
-                                port.clamp(1024, 65000) as u16,
-                                &uid,
-                            ) {
-                                Ok(h) => {
-                                    direct_host = Some(h);
-                                    airplay_started = true;
-                                    emit_event(&format!(
-                                        r#"{{"ev":"airplay_status","ok":true,"code":0,"name":"{}"}}"#,
-                                        json_escape(&server_name)
-                                    ));
-                                }
-                                Err(e) => {
-                                    tracing::error!(%e, "DirectShairplayHost restart failed");
-                                    airplay_started = false;
-                                    emit_event(&format!(
-                                        r#"{{"ev":"airplay_status","ok":false,"code":-11,"name":"{}"}}"#,
-                                        json_escape(&server_name)
-                                    ));
-                                }
-                            }
+                            direct_host = start_direct_host(&native_dir, &server_name, port, true);
+                            airplay_started = direct_host.is_some();
+                            last_start_attempt = Instant::now();
                         } else {
                             if let Some(stop) = fn_stop_airplay {
                                 stop();
@@ -802,6 +856,42 @@ fn main() {
             let _ = CloseHandle(h);
         }
     }
+    tracing::info!("bridge stopped");
+    if let Some(sink) = LOG.get() {
+        sink.flush();
+    }
+}
+
+/// Starts the AirPlay server and reports the outcome. Repeated failures stay quiet unless
+/// `report_failure` is set.
+fn start_direct_host(
+    native_dir: &std::path::Path,
+    server_name: &str,
+    port: i32,
+    report_failure: bool,
+) -> Option<shairplay_host::DirectShairplayHost> {
+    let result = shairplay_host::DirectShairplayHost::start(
+        native_dir,
+        server_name,
+        port.clamp(1024, 65000) as u16,
+        &deterministic_guid_31(server_name),
+    );
+    match &result {
+        Ok(_) => emit_event(&format!(
+            r#"{{"ev":"airplay_status","ok":true,"code":0,"name":"{}"}}"#,
+            json_escape(server_name)
+        )),
+        Err(e) => {
+            tracing::error!(%e, "AirPlay server failed to start");
+            if report_failure {
+                emit_event(&format!(
+                    r#"{{"ev":"airplay_status","ok":false,"code":-11,"name":"{}"}}"#,
+                    json_escape(server_name)
+                ));
+            }
+        }
+    }
+    result.ok()
 }
 
 unsafe fn start_aus_service(

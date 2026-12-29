@@ -4,6 +4,7 @@ use std::mem::size_of;
 use std::path::Path;
 
 use egui::{ClippedPrimitive, ImageData, TextureId, TexturesDelta};
+use promirror_media::d3d11_ctx::GpuGate;
 use windows::core::{PCSTR, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -124,14 +125,12 @@ impl VideoSurfaceTarget {
         }
     }
 
-    /// Reads back the current GPU video frame and saves a crisp PNG or JPEG screenshot directly.
-    pub fn save_screenshot(
+    /// Reads the picture back from the GPU.
+    pub fn read_image(
         &self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        path: &Path,
-        as_png: bool,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<image::RgbaImage, String> {
         unsafe {
             let stg_desc = D3D11_TEXTURE2D_DESC {
                 Width: self.width,
@@ -174,28 +173,35 @@ impl VideoSurfaceTarget {
             }
             context.Unmap(&stg, 0);
 
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let img = image::RgbaImage::from_raw(self.width, self.height, rgba)
-                .ok_or_else(|| "invalid image buffer".to_string())?;
-            if as_png {
-                img.save_with_format(path, image::ImageFormat::Png)
-                    .map_err(|e| e.to_string())?;
-            } else {
-                image::DynamicImage::ImageRgba8(img)
-                    .to_rgb8()
-                    .save_with_format(path, image::ImageFormat::Jpeg)
-                    .map_err(|e| e.to_string())?;
-            }
-            Ok(())
+            image::RgbaImage::from_raw(self.width, self.height, rgba)
+                .ok_or_else(|| "invalid image buffer".to_string())
         }
     }
+}
+
+/// Saves a screenshot. Encoding takes a noticeable fraction of a second.
+pub fn save_image(
+    img: image::RgbaImage,
+    path: &Path,
+    as_png: bool,
+) -> std::result::Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if as_png {
+        img.save_with_format(path, image::ImageFormat::Png)
+    } else {
+        image::DynamicImage::ImageRgba8(img)
+            .to_rgb8()
+            .save_with_format(path, image::ImageFormat::Jpeg)
+    }
+    .map_err(|e| e.to_string())
 }
 
 pub struct EguiD3d11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    gate: GpuGate,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
@@ -311,6 +317,7 @@ impl EguiD3d11Renderer {
             device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
 
             Ok(Self {
+                gate: GpuGate::new(&device),
                 device,
                 context,
                 vs: vs.unwrap(),
@@ -461,6 +468,12 @@ impl EguiD3d11Renderer {
             ));
         }
 
+        if !draws.is_empty() {
+            unsafe { self.ensure_buffers(verts.len(), indices.len())? };
+        }
+
+        // The video thread draws on the same context.
+        let _gate = self.gate.enter();
         unsafe {
             self.context.ClearRenderTargetView(rtv, &clear_rgba);
             self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -468,8 +481,6 @@ impl EguiD3d11Renderer {
             if draws.is_empty() {
                 return Ok(());
             }
-
-            self.ensure_buffers(verts.len(), indices.len())?;
 
             let mut mapped_v = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(

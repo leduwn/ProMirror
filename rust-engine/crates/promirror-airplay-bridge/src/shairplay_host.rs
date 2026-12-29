@@ -13,19 +13,21 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use promirror_core::placement::{control_closed, EndReason};
+use promirror_core::recovery::force_keyframe_request;
 use promirror_ipc::protocol::{PKT_FLAG_DISCONTINUITY, PKT_FLAG_KEYFRAME};
-use promirror_ipc::ring::qpc_now;
+use promirror_ipc::ring::{qpc_freq, qpc_now};
 use promirror_ipc::sps::{avcc_extradata_to_annexb, avcc_packet_to_annexb};
 use rand_core::{OsRng, RngCore};
 use windows::core::{PCSTR, PCWSTR};
@@ -33,7 +35,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Networking::WinSock::SOCKET;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA, LoadLibraryW};
 
-use crate::{emit_event, emit_stream_close, emit_stream_open, json_escape, media_hooks, net_hooks};
+use crate::{emit_event, emit_stream_close, json_escape, media_hooks, net_hooks};
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 
@@ -148,22 +150,73 @@ struct ClientMeta {
     os_ver: String,
 }
 
+/// Why a mirror session was stopped from our side. Zero while it runs.
+mod stop {
+    /// The app closed it.
+    pub const CLOSED: u8 = 1;
+    /// The same phone connected again.
+    pub const REPLACED: u8 = 2;
+    /// The phone announced that it stopped mirroring.
+    pub const ENDED: u8 = 3;
+    /// The phone's control connection timed out.
+    pub const LOST: u8 = 4;
+}
+
+/// A phone opens its sound within this time after connecting.
+const JUST_CONNECTED: Duration = Duration::from_secs(3);
+/// How long a connection that broke may still be reported as closed.
+const STALE_CLOSE: Duration = Duration::from_secs(30);
+
 struct ActiveMirrorSession {
     ip: Ipv4Addr,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicU8>,
     stream: TcpStream,
+    started: Instant,
+    /// Performance counter value when the phone last sent something.
+    last_packet: Arc<AtomicI64>,
+    /// The same phone's previous session did not end properly.
+    follows_broken: bool,
+}
+
+impl ActiveMirrorSession {
+    fn close(&self, reason: u8) {
+        let _ = self.stop.compare_exchange(0, reason, Ordering::SeqCst, Ordering::SeqCst);
+        // Unblocks the session's thread, which waits in a read.
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 struct SharedState {
     mirror_port: AtomicU32,
     event_port: AtomicU32,
     next_session_id: AtomicU64,
-    mac_cstr: Mutex<CString>,
     pending_keys: Mutex<HashMap<Ipv4Addr, PendingMirrorKey>>,
     key_cv: Condvar,
     latest_key: Mutex<Option<(Ipv4Addr, PendingMirrorKey)>>,
     client_meta: Mutex<HashMap<Ipv4Addr, ClientMeta>>,
     active_sessions: Mutex<HashMap<u64, ActiveMirrorSession>>,
+    /// The phone that most recently connected, and when.
+    last_contact: Mutex<Option<(Ipv4Addr, Instant)>>,
+    /// Phones whose session ended without them stopping it, and when.
+    broken: Mutex<HashMap<Ipv4Addr, Instant>>,
+    /// Reverse connections opened by phones, used to send them commands, with the phone's port.
+    event_channels: Mutex<HashMap<Ipv4Addr, (u16, TcpStream)>>,
+    next_cseq: AtomicU32,
+}
+
+fn note_contact(ip: Ipv4Addr) {
+    if !ip.is_unspecified() {
+        if let Ok(mut last) = shared_state().last_contact.lock() {
+            *last = Some((ip, Instant::now()));
+        }
+    }
+}
+
+/// Session ids continue after `base`, like the ids in [`media_hooks::set_id_base`].
+pub fn set_id_base(base: u32) {
+    shared_state()
+        .next_session_id
+        .store(base as u64 + 1001, Ordering::Relaxed);
 }
 
 static STATE: OnceLock<Arc<SharedState>> = OnceLock::new();
@@ -174,12 +227,15 @@ fn shared_state() -> &'static Arc<SharedState> {
             mirror_port: AtomicU32::new(36000),
             event_port: AtomicU32::new(36001),
             next_session_id: AtomicU64::new(1001),
-            mac_cstr: Mutex::new(CString::new("00:11:22:33:44:55").unwrap()),
             pending_keys: Mutex::new(HashMap::new()),
             key_cv: Condvar::new(),
             latest_key: Mutex::new(None),
             client_meta: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashMap::new()),
+            last_contact: Mutex::new(None),
+            broken: Mutex::new(HashMap::new()),
+            event_channels: Mutex::new(HashMap::new()),
+            next_cseq: AtomicU32::new(1),
         })
     })
 }
@@ -216,7 +272,18 @@ unsafe extern "C" fn cb_audio_init(
     channels: c_int,
     samplerate: c_int,
 ) -> *mut c_void {
-    let audio_id = media_hooks::alloc_audio_id();
+    let st = shared_state();
+    let phones: Vec<Ipv4Addr> = st
+        .active_sessions
+        .lock()
+        .map(|m| m.values().map(|s| s.ip).collect())
+        .unwrap_or_default();
+    let last_contact = st.last_contact.lock().ok().and_then(|l| *l);
+    let audio_id = media_hooks::alloc_audio_id(
+        &phones,
+        last_contact.map(|(ip, _)| ip),
+        last_contact.is_some_and(|(_, at)| at.elapsed() < JUST_CONNECTED),
+    );
     let sr = if samplerate > 0 { samplerate as u32 } else { 44100 };
     let ch = if channels > 0 { channels as u32 } else { 2 };
     tracing::info!(audio_id, bits, ch, sr, "direct libshairplay audio_init");
@@ -244,14 +311,12 @@ unsafe extern "C" fn cb_audio_process(
     if !sess.thread_boosted.swap(true, Ordering::Relaxed) {
         media_hooks::boost_media_thread_pub(false);
     }
-    if !media_hooks::audio_focus_allows(sess.audio_id) {
+    if !media_hooks::is_audible(sess.audio_id) {
         return;
     }
     let slice = std::slice::from_raw_parts(buffer, buflen as usize);
+    // Silence is sent too, so that the player's clock keeps running while the phone is muted.
     let gain = f32::from_bits(sess.gain_bits.load(Ordering::Relaxed));
-    if gain <= 0.0001 {
-        return;
-    }
     if gain >= 0.999 {
         media_hooks::push_audio_pcm(sess.audio_id, sess.sample_rate, sess.channels, slice);
     } else if let Ok(mut buf) = sess.scaled_scratch.lock() {
@@ -259,7 +324,7 @@ unsafe extern "C" fn cb_audio_process(
         buf.reserve(slice.len());
         for chunk in slice.chunks_exact(2) {
             let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-            let scaled = ((s as f32) * gain).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let scaled = ((s as f32) * gain).round() as i16;
             buf.extend_from_slice(&scaled.to_le_bytes());
         }
         media_hooks::push_audio_pcm(sess.audio_id, sess.sample_rate, sess.channels, &buf);
@@ -271,6 +336,12 @@ unsafe extern "C" fn cb_audio_destroy(_cls: *mut c_void, session: *mut c_void) {
         let sess = Box::from_raw(session as *mut ShairplayAudioSession);
         media_hooks::release_audio_id(sess.audio_id);
         tracing::info!(audio_id = sess.audio_id, "direct libshairplay audio_destroy");
+    }
+}
+
+unsafe extern "C" fn cb_audio_flush(_cls: *mut c_void, session: *mut c_void) {
+    if !session.is_null() {
+        media_hooks::push_audio_flush((*(session as *const ShairplayAudioSession)).audio_id);
     }
 }
 
@@ -311,6 +382,7 @@ unsafe extern "C" fn cb_mirror_start(
     key.copy_from_slice(std::slice::from_raw_parts(aes_key_ptr, 16));
     iv.copy_from_slice(std::slice::from_raw_parts(aes_iv_ptr, 16));
     let ip = parse_remote_ipv4(remote_addr_ptr);
+    note_contact(ip);
 
     let entry = PendingMirrorKey {
         key,
@@ -354,17 +426,21 @@ unsafe extern "C" fn cb_get_window_pixel() -> c_int {
 }
 
 unsafe extern "C" fn cb_get_mac_address() -> *const c_char {
-    // Static stable pointer stored in MAC_CSTR_PTR once at init.
-    MAC_CSTR_PTR
-        .get()
-        .map(|s| s.as_ptr())
-        .unwrap_or(b"00:11:22:33:44:55\0".as_ptr() as *const c_char)
+    let mac = MAC_CSTR.load(Ordering::Acquire);
+    if mac.is_null() {
+        b"00:11:22:33:44:55\0".as_ptr() as *const c_char
+    } else {
+        mac
+    }
 }
 
-static MAC_CSTR_PTR: OnceLock<CString> = OnceLock::new();
+/// The address announced over Bonjour. The library keeps the pointer, so a string is never freed;
+/// there is a new one only when the receiver is started again.
+static MAC_CSTR: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
 
 unsafe extern "C" fn cb_on_client_model(remote_addr: *const u8, model: *const c_char) {
     let ip = parse_remote_ipv4(remote_addr);
+    note_contact(ip);
     let m = cstr_lossy(model);
     if !m.is_empty() {
         if let Ok(mut map) = shared_state().client_meta.lock() {
@@ -376,6 +452,7 @@ unsafe extern "C" fn cb_on_client_model(remote_addr: *const u8, model: *const c_
 
 unsafe extern "C" fn cb_on_client_name(remote_addr: *const u8, name: *const c_char) {
     let ip = parse_remote_ipv4(remote_addr);
+    note_contact(ip);
     let n = cstr_lossy(name);
     if !n.is_empty() {
         if let Ok(mut map) = shared_state().client_meta.lock() {
@@ -414,8 +491,7 @@ unsafe extern "C" fn cb_on_http_event(
     let path = cstr_lossy(url);
     if path == "/stop2" {
         let ip = parse_remote_ipv4(remote_addr);
-        tracing::info!(%ip, "libshairplay /stop2 -> closing active mirror session");
-        close_sessions_for_ip(ip);
+        control_connection_closed(ip);
     }
     std::ptr::null()
 }
@@ -429,18 +505,50 @@ unsafe extern "C" fn cb_raop_log(_cls: *mut c_void, level: c_int, msg: *const c_
     }
 }
 
-fn close_sessions_for_ip(ip: Ipv4Addr) {
+fn control_connection_closed(ip: Ipv4Addr) {
+    let Ok(map) = shared_state().active_sessions.lock() else { return };
+    let phone = map.iter().filter(|(_, s)| s.ip == ip && !ip.is_unspecified());
+    for (session_id, sess) in phone {
+        let age_ms = sess.started.elapsed().as_millis() as u64;
+        let silent = qpc_now() - sess.last_packet.load(Ordering::Relaxed);
+        let silent_ms = (silent.max(0) as i128 * 1000 / qpc_freq() as i128) as u64;
+        let meaning = control_closed(age_ms, silent_ms, sess.follows_broken);
+        tracing::info!(session_id, %ip, age_ms, silent_ms, ?meaning, "libshairplay /stop2");
+        match meaning {
+            Some(EndReason::Lost) => sess.close(stop::LOST),
+            Some(_) => sess.close(stop::ENDED),
+            None => {}
+        }
+    }
+}
+
+fn close_sessions_for_ip(ip: Ipv4Addr, reason: u8) {
     if ip.is_unspecified() {
         return;
     }
     if let Ok(map) = shared_state().active_sessions.lock() {
-        for sess in map.values() {
-            if sess.ip == ip {
-                sess.stop.store(true, Ordering::SeqCst);
-                let _ = sess.stream.shutdown(Shutdown::Both);
-            }
+        for sess in map.values().filter(|s| s.ip == ip) {
+            sess.close(reason);
         }
     }
+}
+
+/// Ends the sessions a reconnecting phone left behind and waits until they have reported their
+/// end, so the app sees "closed" before "opened". After a Wi-Fi drop the old connection would
+/// otherwise linger until keep-alive gives up on it, holding the window and the sound.
+fn replace_sessions_for_ip(ip: Ipv4Addr) {
+    close_sessions_for_ip(ip, stop::REPLACED);
+    for _ in 0..100 {
+        let remaining = shared_state()
+            .active_sessions
+            .lock()
+            .is_ok_and(|m| m.values().any(|s| s.ip == ip));
+        if ip.is_unspecified() || !remaining {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    tracing::warn!(%ip, "previous mirror session did not end in time");
 }
 
 // --- Pure-Rust Bonjour (`dnssd.dll`) RAII Advertiser ---
@@ -629,26 +737,36 @@ fn bind_first_free(start_port: u16, max_tries: u16) -> std::io::Result<(TcpListe
 fn wait_for_mirror_key(peer_ip: Ipv4Addr, timeout: Duration) -> Option<PendingMirrorKey> {
     let st = shared_state();
     let deadline = Instant::now() + timeout;
+    // Taking another address's key is a last resort: with two phones connecting together it
+    // would decrypt one phone's picture with the other's key.
+    let fallback_at = Instant::now() + timeout / 2;
     let mut guard = st.pending_keys.lock().ok()?;
     loop {
         if let Some(k) = guard.remove(&peer_ip) {
             if k.created.elapsed() < Duration::from_secs(30) {
+                if let Ok(mut lat) = st.latest_key.lock() {
+                    lat.take_if(|(ip, _)| *ip == peer_ip);
+                }
                 return Some(k);
             }
         }
-        // Fallback: if NAT / dual-stack mapped address differs slightly, accept a very recent (<3s) key
-        if let Ok(mut lat) = st.latest_key.lock() {
-            if let Some((_, k)) = lat.as_ref() {
-                if k.created.elapsed() < Duration::from_secs(3) {
-                    return lat.take().map(|(_, k)| k);
+        let now = Instant::now();
+        if now >= fallback_at {
+            // The phone's address can differ between connections (NAT, dual stack).
+            if let Ok(mut lat) = st.latest_key.lock() {
+                if let Some((ip, k)) =
+                    lat.take_if(|(_, k)| k.created.elapsed() < Duration::from_secs(3))
+                {
+                    guard.remove(&ip);
+                    return Some(k);
                 }
             }
         }
-        let now = Instant::now();
         if now >= deadline {
             return None;
         }
-        let (g, _) = st.key_cv.wait_timeout(guard, deadline - now).ok()?;
+        let until = if now < fallback_at { fallback_at } else { deadline };
+        let (g, _) = st.key_cv.wait_timeout(guard, until - now).ok()?;
         guard = g;
     }
 }
@@ -678,9 +796,15 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
     };
 
     let st = shared_state();
+    replace_sessions_for_ip(peer_ip);
     let session_id = st.next_session_id.fetch_add(1, Ordering::Relaxed);
     let stream_id = media_hooks::alloc_stream_id();
-    let session_stop = Arc::new(AtomicBool::new(false));
+    let session_stop = Arc::new(AtomicU8::new(0));
+    let last_packet = Arc::new(AtomicI64::new(qpc_now()));
+    let follows_broken = st.broken.lock().is_ok_and(|mut broken| {
+        broken.retain(|_, at| at.elapsed() < STALE_CLOSE);
+        broken.contains_key(&peer_ip)
+    });
 
     if let Ok(dup) = stream.try_clone() {
         if let Ok(mut map) = st.active_sessions.lock() {
@@ -690,6 +814,9 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
                     ip: peer_ip,
                     stop: session_stop.clone(),
                     stream: dup,
+                    started: Instant::now(),
+                    last_packet: last_packet.clone(),
+                    follows_broken,
                 },
             );
         }
@@ -714,11 +841,14 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
     let ios_ver = parse_ios_major(&meta.os_ver);
 
     emit_event(&format!(
-        r#"{{"ev":"airplay_connect","id":{},"type":1,"status":2,"connected":true,"name":"{}"}}"#,
+        r#"{{"ev":"airplay_connect","id":{},"type":1,"status":2,"connected":true,"addr":"{}","name":"{}"}}"#,
         session_id,
+        peer_ip,
         json_escape(&dev_name)
     ));
-    emit_stream_open(stream_id, "airplay");
+    emit_event(&format!(
+        r#"{{"ev":"stream_open","stream_id":{stream_id},"via":"airplay","id":{session_id}}}"#
+    ));
 
     tracing::info!(
         session_id,
@@ -740,13 +870,17 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
     let mut width: u32 = 0;
     let mut height: u32 = 0;
     let mut logged_first = false;
+    // A connection that breaks is worth waiting for; one the phone closed properly is not.
+    let mut lost = false;
 
-    while !global_stop.load(Ordering::Relaxed) && !session_stop.load(Ordering::Relaxed) {
+    while !global_stop.load(Ordering::Relaxed) && session_stop.load(Ordering::Relaxed) == 0 {
         if let Err(e) = stream.read_exact(&mut hdr_buf) {
             tracing::info!(session_id, %e, "AirPlay mirror TCP header EOF/closed");
+            lost = e.kind() != std::io::ErrorKind::UnexpectedEof;
             break;
         }
         let capture_qpc = qpc_now();
+        last_packet.store(capture_qpc, Ordering::Relaxed);
         let payload_size = u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]) as usize;
         let payload_type = u16::from_le_bytes([hdr_buf[4], hdr_buf[5]]);
         let ntp = u64::from_le_bytes([
@@ -764,6 +898,7 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
         if payload_size > 0 {
             if let Err(e) = stream.read_exact(&mut payload_buf) {
                 tracing::info!(session_id, %e, "AirPlay mirror TCP payload EOF/closed");
+                lost = true;
                 break;
             }
         }
@@ -870,7 +1005,8 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
                     need_sps_pps = true;
                 }
             }
-            // 2 = Heartbeat, 5 = StreamingReport -> ignore cleanly
+            // 2 = Heartbeat, 5 = StreamingReport. A phone that is asleep sends neither, so their
+            // absence proves nothing; TCP keep-alive is what detects a phone that is gone.
             2 | 5 => {}
             other => {
                 tracing::trace!(session_id, payload_type = other, payload_size, "ignored mirror packet");
@@ -878,17 +1014,33 @@ fn run_mirror_client_session(mut stream: TcpStream, peer: SocketAddr, global_sto
         }
     }
 
-    if let Ok(mut map) = st.active_sessions.lock() {
-        map.remove(&session_id);
+    let reason = match session_stop.load(Ordering::SeqCst) {
+        stop::CLOSED => "closed",
+        stop::REPLACED => "replaced",
+        stop::ENDED => "ended",
+        stop::LOST => "lost",
+        _ if lost => "lost",
+        _ => "ended",
+    };
+    if reason != "ended" {
+        if let Ok(mut broken) = st.broken.lock() {
+            broken.insert(peer_ip, Instant::now());
+        }
     }
     media_hooks::push_video_reset(stream_id);
     emit_stream_close(stream_id);
     emit_event(&format!(
-        r#"{{"ev":"airplay_connect","id":{},"type":1,"status":3,"connected":false,"name":"{}"}}"#,
+        r#"{{"ev":"airplay_connect","id":{},"type":1,"status":3,"connected":false,"reason":"{}","addr":"{}","name":"{}"}}"#,
         session_id,
+        reason,
+        peer_ip,
         json_escape(&dev_name)
     ));
-    tracing::info!(session_id, stream_id, "Pure-Rust AirPlay mirror video session ended");
+    // Last, because the same phone's next session waits for this before it reports itself.
+    if let Ok(mut map) = st.active_sessions.lock() {
+        map.remove(&session_id);
+    }
+    tracing::info!(session_id, stream_id, reason, "Pure-Rust AirPlay mirror video session ended");
 }
 
 // --- Public `DirectShairplayHost` controller ---
@@ -899,9 +1051,37 @@ pub struct DirectShairplayHost {
     fn_raop_stop: FnRaopStop,
     fn_raop_destroy: FnRaopDestroy,
     bonjour: Option<BonjourReg>,
+    advertising: Advertising,
     stop_flag: Arc<AtomicBool>,
     mirror_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
+}
+
+/// What Bonjour was told, kept so it can be told again when the network changes.
+struct Advertising {
+    server_name: String,
+    mac_colon: String,
+    raop_prefix: String,
+    port: u16,
+    /// Addresses the current registration was made with; empty means it must be renewed.
+    ips: Vec<Ipv4Addr>,
+    /// A different set seen once. It must be seen twice before acting on it.
+    changed_ips: Vec<Ipv4Addr>,
+    last_check: Instant,
+}
+
+const NETWORK_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// The main loop never pauses this long on its own, so the PC must have been asleep.
+const SLEEP_GAP: Duration = Duration::from_secs(15);
+
+fn lan_ips() -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = net_hooks::active_lan_ipv4s_and_macs()
+        .into_iter()
+        .map(|(ip, _)| ip)
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips
 }
 
 fn select_hwaddr(server_name: &str) -> ([u8; 6], String) {
@@ -952,11 +1132,7 @@ impl DirectShairplayHost {
         }
 
         let (hwaddr, mac_colon) = select_hwaddr(server_name);
-        let mac_c = CString::new(mac_colon.as_str()).unwrap();
-        let _ = MAC_CSTR_PTR.set(mac_c.clone());
-        if let Ok(mut g) = shared_state().mac_cstr.lock() {
-            *g = mac_c;
-        }
+        MAC_CSTR.store(CString::new(mac_colon.as_str()).unwrap().into_raw(), Ordering::Release);
 
         // 1. Bind Pure-Rust Mirroring Video TCP Server (port 36000+) & Event TCP Server (port 36001+)
         let (mirror_listener, mirror_port) =
@@ -981,7 +1157,7 @@ impl DirectShairplayHost {
             LoadLibraryW(PCWSTR(dll_w.as_ptr()))
                 .map_err(|e| format!("LoadLibraryW(libshairplay-1.dll) failed: {e}"))?
         };
-        let hooked = unsafe { net_hooks::install_shairplay_hooks(h_shairplay) };
+        let hooked = unsafe { net_hooks::install_shairplay_hooks(h_shairplay, note_contact) };
         tracing::info!(hooked, "direct libshairplay-1.dll WS2_32 IAT hooks installed");
 
         let fn_raop_init: FnRaopInit =
@@ -1002,7 +1178,7 @@ impl DirectShairplayHost {
             audio_init: cb_audio_init,
             audio_process: cb_audio_process,
             audio_destroy: cb_audio_destroy,
-            audio_flush: None,
+            audio_flush: Some(cb_audio_flush),
             audio_set_volume: Some(cb_audio_set_volume),
             audio_set_metadata: Some(cb_audio_noop_meta),
             audio_set_coverart: Some(cb_audio_noop_meta),
@@ -1112,9 +1288,24 @@ impl DirectShairplayHost {
             .spawn(move || {
                 while !stop_e.load(Ordering::Relaxed) {
                     match event_listener.accept() {
-                        Ok((mut stream, _peer)) => {
+                        Ok((mut stream, peer)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            // Keep-alive ends the connection of a phone that vanished.
+                            unsafe {
+                                net_hooks::tune_airplay_socket(
+                                    SOCKET(stream.as_raw_socket() as usize),
+                                    true,
+                                );
+                            }
+                            if let (SocketAddr::V4(v4), Ok(dup)) = (peer, stream.try_clone()) {
+                                if let Ok(mut map) = shared_state().event_channels.lock() {
+                                    if let Some((_, old)) = map.insert(*v4.ip(), (v4.port(), dup)) {
+                                        let _ = old.shutdown(Shutdown::Both);
+                                    }
+                                }
+                            }
                             let s_stop = stop_e.clone();
                             let _ = thread::Builder::new()
                                 .name("airplay-event-conn".into())
@@ -1128,6 +1319,13 @@ impl DirectShairplayHost {
                                                 if e.kind() == std::io::ErrorKind::WouldBlock
                                                     || e.kind() == std::io::ErrorKind::TimedOut => {}
                                             Err(_) => break,
+                                        }
+                                    }
+                                    if let (SocketAddr::V4(v4), Ok(mut map)) =
+                                        (peer, shared_state().event_channels.lock())
+                                    {
+                                        if map.get(v4.ip()).is_some_and(|(port, _)| *port == v4.port()) {
+                                            map.remove(v4.ip());
                                         }
                                     }
                                 });
@@ -1158,6 +1356,15 @@ impl DirectShairplayHost {
             fn_raop_stop,
             fn_raop_destroy,
             bonjour,
+            advertising: Advertising {
+                server_name: server_name.to_owned(),
+                mac_colon,
+                raop_prefix: raop_prefix.to_owned(),
+                port: raop_port,
+                ips: lan_ips(),
+                changed_ips: Vec::new(),
+                last_check: Instant::now(),
+            },
             stop_flag,
             mirror_thread,
             event_thread,
@@ -1168,9 +1375,71 @@ impl DirectShairplayHost {
         if let Ok(map) = shared_state().active_sessions.lock() {
             for (id, sess) in map.iter() {
                 if target_id.is_none() || target_id == Some(*id) {
-                    sess.stop.store(true, Ordering::SeqCst);
-                    let _ = sess.stream.shutdown(Shutdown::Both);
+                    sess.close(stop::CLOSED);
                 }
+            }
+        }
+    }
+
+    /// Address of the phone behind a session id.
+    pub fn session_ip(&self, id: u64) -> Option<Ipv4Addr> {
+        shared_state().active_sessions.lock().ok()?.get(&id).map(|s| s.ip)
+    }
+
+    /// Asks the phone behind `session_id` to send a complete picture.
+    pub fn request_keyframe(&self, session_id: u64) {
+        let Some(ip) = self.session_ip(session_id) else {
+            return;
+        };
+        let st = shared_state();
+        let Ok(mut channels) = st.event_channels.lock() else {
+            return;
+        };
+        let request = force_keyframe_request(st.next_cseq.fetch_add(1, Ordering::Relaxed));
+        let result = channels.get_mut(&ip).map(|(_, c)| c.write_all(&request));
+        match result {
+            Some(Ok(())) => tracing::info!(session_id, %ip, "keyframe requested"),
+            Some(Err(e)) => {
+                channels.remove(&ip);
+                tracing::warn!(session_id, %ip, %e, "keyframe request not sent");
+            }
+            None => tracing::warn!(session_id, %ip, "no event channel for keyframe request"),
+        }
+    }
+
+    /// Call regularly. Announces the receiver again after the PC changes network or wakes up;
+    /// otherwise phones keep seeing the old address, or nothing at all.
+    pub fn maintain(&mut self) {
+        let adv = &mut self.advertising;
+        let gap = adv.last_check.elapsed();
+        if gap < NETWORK_CHECK_EVERY {
+            return;
+        }
+        adv.last_check = Instant::now();
+        if gap > SLEEP_GAP {
+            tracing::info!(?gap, "resumed from sleep");
+            adv.ips.clear();
+        }
+        let now = lan_ips();
+        if now.is_empty() || now == adv.ips {
+            adv.changed_ips.clear();
+            return;
+        }
+        if now != adv.changed_ips {
+            adv.changed_ips = now;
+            return;
+        }
+        tracing::info!(?now, before = ?adv.ips, "network changed; announcing AirPlay again");
+        self.bonjour = None;
+        match BonjourReg::register(&adv.server_name, &adv.mac_colon, &adv.raop_prefix, adv.port) {
+            Ok(b) => {
+                self.bonjour = Some(b);
+                adv.ips = now;
+                adv.changed_ips.clear();
+            }
+            Err(e) => {
+                tracing::warn!(%e, "announcing AirPlay failed; retrying");
+                adv.ips.clear();
             }
         }
     }

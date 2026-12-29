@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
+use crate::d3d11_ctx::GpuGate;
 use crate::mf_decoder::DecodedSurface;
 
 pub struct PreparedSurface {
@@ -91,6 +92,7 @@ struct CpuPlaneCache {
 pub struct GpuNv12Processor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    gate: GpuGate,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -149,6 +151,7 @@ impl GpuNv12Processor {
             device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))?;
 
             Ok(Self {
+                gate: GpuGate::new(&device),
                 device,
                 context,
                 vs: vs.unwrap(),
@@ -335,6 +338,7 @@ impl GpuNv12Processor {
             _pad0: [0.0; 3],
         };
 
+        let _gate = self.gate.enter();
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context

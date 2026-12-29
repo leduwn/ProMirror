@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 
+use crate::d3d11_ctx::GpuGate;
 use crate::gpu_processor::{ColorGrading, PreparedSurface};
 
 const EXPORT_SHADER_SRC: &str = include_str!("../../../shaders/nv12_to_yuy2_bt709.hlsl");
@@ -113,6 +114,7 @@ impl RtStagingPair {
 pub struct GpuVcamExporter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    gate: GpuGate,
     vs: ID3D11VertexShader,
     ps_yuy2: ID3D11PixelShader,
     ps_nv12_y: ID3D11PixelShader,
@@ -166,6 +168,7 @@ impl GpuVcamExporter {
             device.CreateBuffer(&cb_desc, None, Some(&mut cbuf))?;
 
             Ok(Self {
+                gate: GpuGate::new(&device),
                 device,
                 context,
                 vs: vs.unwrap(),
@@ -373,6 +376,7 @@ impl GpuVcamExporter {
         vp_w: u32,
         vp_h: u32,
     ) {
+        let _gate = self.gate.enter();
         self.context
             .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
         let vp = D3D11_VIEWPORT {

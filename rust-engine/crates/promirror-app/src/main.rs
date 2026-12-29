@@ -13,49 +13,39 @@ mod assets;
 mod bridge_client;
 mod config;
 mod decode_pool;
+mod diagnostics;
 mod egui_d3d11;
+mod frames;
 mod native_airplay;
 mod native_usb;
+mod presenter;
+mod swapchain;
 mod ui;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-use promirror_audio::wasapi::{AudioControl, WasapiAudioEngine};
+use promirror_audio::wasapi::{AudioControl, WasapiAudioEngine, BRIDGE_SOURCE};
+use promirror_core::backoff::RestartBackoff;
+use promirror_core::placement::{place_stream, wait_for_return_ms, EndReason, Origin, Placement, WindowUse};
+use promirror_core::recovery::{RecoveryAction, RecoveryWatchdog};
+use promirror_core::rotating_log::LogSink;
 use promirror_ipc::control::SharedControlBlock;
 use promirror_ipc::protocol::*;
-use promirror_ipc::ring::{qpc_delta_ms, qpc_now, ShmRingConsumer};
-use promirror_ipc::vcam_shm::{
-    vcam_last_device_size_path, VcamShmWriter, VCAM_FMT_NV12, VCAM_MAX_CAMERAS,
-};
+use promirror_ipc::ring::ShmRingConsumer;
+use promirror_ipc::vcam_shm::VCAM_MAX_CAMERAS;
 use promirror_media::d3d11_ctx::D3d11Context;
-use promirror_media::gpu_processor::{GpuNv12Processor, PreparedSurface};
-use promirror_media::scheduling::{preserve_timer_and_boost_process, MmcssGuard};
-use promirror_media::vcam_export::GpuVcamExporter;
-use promirror_vcam::guids::fit_native_size_for_vcam;
+use promirror_media::gpu_processor::GpuNv12Processor;
+use promirror_media::scheduling::{keep_awake, now_ns, preserve_timer_and_boost_process};
 use promirror_vcam::VirtualCameraSession;
-use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
-};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsIconic, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
@@ -75,12 +65,18 @@ use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, Window
 use crate::assets::UiAssets;
 use crate::bridge_client::{
     register_vcam_4slots_admin, run_wxusb_driver_installer, BridgeClient, BridgeEvent,
+    BridgeOptions,
 };
 use crate::config::AppConfig;
-use crate::decode_pool::{AppWakeEvent, VideoDecodePool};
-use crate::egui_d3d11::{EguiD3d11Renderer, VideoSurfaceTarget, VIDEO_TEXTURE_ID};
+use crate::decode_pool::VideoDecodePool;
+use crate::egui_d3d11::{EguiD3d11Renderer, VIDEO_TEXTURE_ID};
+use crate::frames::{AppWakeEvent, FrameHub, StreamCounters, VideoFormat};
 use crate::native_airplay::NativeAirPlayHost;
 use crate::native_usb::NativeUsbHost;
+use crate::presenter::{
+    CameraFeed, Output, Presenter, VideoEvent, ViewId, ViewState, ViewStats, WindowOutput,
+};
+use crate::swapchain::SwapChainWrap;
 use crate::ui::{
     bezel_inner_ratios, compute_mirror_layout, configure_light_theme, render_ui, AppState,
     DeviceBezel, ScreenPage, UiActions, UsbGuideStage, CARD_SHADOW_PAD, TOOLBAR_LANDSCAPE_OPEN_H,
@@ -90,183 +86,18 @@ use crate::ui::{
 const MAX_DEVICE_WINDOWS: usize = 4;
 const DEFAULT_HOME_W: f64 = 408.0 + (CARD_SHADOW_PAD as f64) * 2.0;
 const DEFAULT_HOME_H: f64 = 592.0 + (CARD_SHADOW_PAD as f64) * 2.0;
-
-struct DCompState {
-    _device: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
-}
-
-struct SwapChainWrap {
-    sc: IDXGISwapChain1,
-    rtv: Option<ID3D11RenderTargetView>,
-    dcomp: Option<DCompState>,
-    sc_flags: u32,
-    w: u32,
-    h: u32,
-}
-
-impl SwapChainWrap {
-    fn new(ctx: &D3d11Context, hwnd: HWND, w: u32, h: u32) -> windows::core::Result<Self> {
-        let w = w.max(64);
-        let h = h.max(64);
-        if let Ok(dc_wrap) = Self::try_create_dcomp(ctx, hwnd, w, h) {
-            return Ok(dc_wrap);
-        }
-        Self::create_hwnd_fallback(ctx, hwnd, w, h)
-    }
-
-    fn try_create_dcomp(
-        ctx: &D3d11Context,
-        hwnd: HWND,
-        w: u32,
-        h: u32,
-    ) -> windows::core::Result<Self> {
-        unsafe {
-            let dxgi_dev: IDXGIDevice = ctx.device.cast()?;
-            let dcomp_dev: IDCompositionDevice = DCompositionCreateDevice(&dxgi_dev)?;
-            let target: IDCompositionTarget = dcomp_dev.CreateTargetForHwnd(hwnd, true)?;
-            let visual: IDCompositionVisual = dcomp_dev.CreateVisual()?;
-
-            let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-            let mut sc_flags = waitable_flag;
-            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: w,
-                Height: h,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: sc_flags,
-            };
-            let sc = match ctx
-                .factory
-                .CreateSwapChainForComposition(&ctx.device, &desc, None)
-            {
-                Ok(sc) => {
-                    if let Ok(sc2) = sc.cast::<IDXGISwapChain2>() {
-                        let _ = sc2.SetMaximumFrameLatency(1);
-                    }
-                    sc
-                }
-                Err(_) => {
-                    sc_flags = 0;
-                    desc.Flags = 0;
-                    ctx.factory
-                        .CreateSwapChainForComposition(&ctx.device, &desc, None)?
-                }
-            };
-            let back: ID3D11Texture2D = sc.GetBuffer(0)?;
-            let mut rtv = None;
-            ctx.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-
-            visual.SetContent(&sc)?;
-            target.SetRoot(&visual)?;
-            dcomp_dev.Commit()?;
-
-            Ok(Self {
-                sc,
-                rtv,
-                dcomp: Some(DCompState {
-                    _device: dcomp_dev,
-                    _target: target,
-                    _visual: visual,
-                }),
-                sc_flags,
-                w,
-                h,
-            })
-        }
-    }
-
-    fn create_hwnd_fallback(
-        ctx: &D3d11Context,
-        hwnd: HWND,
-        w: u32,
-        h: u32,
-    ) -> windows::core::Result<Self> {
-        unsafe {
-            let candidates = [
-                (DXGI_SWAP_EFFECT_DISCARD, 2u32),
-                (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32),
-            ];
-            let mut last_err = None;
-            for (effect, buf_count) in candidates {
-                let desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: w,
-                    Height: h,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    Stereo: false.into(),
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: buf_count,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: effect,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    Flags: 0,
-                };
-                match ctx
-                    .factory
-                    .CreateSwapChainForHwnd(&ctx.device, hwnd, &desc, None, None)
-                {
-                    Ok(sc) => {
-                        let back: ID3D11Texture2D = sc.GetBuffer(0)?;
-                        let mut rtv = None;
-                        ctx.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-                        return Ok(Self {
-                            sc,
-                            rtv,
-                            dcomp: None,
-                            sc_flags: 0,
-                            w,
-                            h,
-                        });
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Err(last_err.unwrap())
-        }
-    }
-
-    fn is_transparent(&self) -> bool {
-        self.dcomp.is_some()
-    }
-
-    fn resize(&mut self, ctx: &D3d11Context, w: u32, h: u32) {
-        let w = w.max(64);
-        let h = h.max(64);
-        let size_changed = w != self.w || h != self.h;
-        if !size_changed && self.rtv.is_some() {
-            return;
-        }
-        unsafe {
-            if size_changed {
-                self.rtv = None;
-                ctx.context.OMSetRenderTargets(None, None);
-                match self.sc.ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(self.sc_flags as i32)) {
-                    Ok(()) => {
-                        self.w = w;
-                        self.h = h;
-                    }
-                    Err(error) => tracing::debug!(%error, width = w, height = h, "video swap chain resize failed"),
-                }
-            }
-            // A failed ResizeBuffers can leave the old back buffer usable. Reacquire its view
-            // so a resize back to the previous dimensions can still present video.
-            let target = self.sc.GetBuffer::<ID3D11Texture2D>(0).and_then(|back| {
-                ctx.device.CreateRenderTargetView(&back, None, Some(&mut self.rtv))
-            });
-            if let Err(error) = target {
-                tracing::debug!(%error, "video swap chain render target unavailable");
-            }
-        }
-    }
-}
+const HOUSEKEEPING: Duration = Duration::from_millis(25);
+/// How long a rotating phone may take to open its next stream.
+const STREAM_SWAP: Duration = Duration::from_millis(450);
+/// Ids handed out by one bridge process. Native receivers use the ids below the first range.
+const BRIDGE_ID_RANGE: u32 = 100_000;
+/// Attempts to get the hardware GPU back before settling for software rendering.
+const GPU_REBUILD_ATTEMPTS: u32 = 30;
+/// Blemishes do not justify asking a phone for keyframes more often than this.
+/// How often to look for a GPU while making do without one.
+const GPU_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+/// Bridge id ranges are reused after this many starts, long before they reach `u32::MAX`.
+const BRIDGE_GENERATIONS: u32 = 40_000;
 
 /// Dedicated borderless opaque Output window sitting directly underneath the Preview bezel
 /// (1:1 faithful to original C# `AppleMirrorContentForm`).
@@ -275,67 +106,82 @@ impl SwapChainWrap {
 /// with ZERO bezel, ZERO toolbar, ZERO top pill, and ZERO settings overlay!
 struct OutputWindowWrap {
     window: Arc<Window>,
-    swapchain: SwapChainWrap,
     last_bounds: (i32, i32, i32, i32),
     last_left_click: Option<Instant>,
 }
 
-/// One floating device/UI window. H.264 decoding runs on its OWN dedicated worker thread in
-/// `VideoDecodePool` so this window only renders & presents on demand when a new GPU frame
-/// or user input arrives (exact 60 Hz per phone, ZERO spin-loop stutter!).
+/// One floating device/UI window. This thread draws the controls; the presenter draws the video.
 struct MirrorWindowSlot {
     window: Arc<Window>,
-    swapchain: SwapChainWrap,
+    /// `None` while the GPU device is being replaced.
+    swapchain: Option<SwapChainWrap>,
     /// Dedicated 100% clean livestream Output window owned beneath this Preview bezel window.
     output: Option<OutputWindowWrap>,
     egui_ctx: egui::Context,
     egui_renderer: EguiD3d11Renderer,
-    processor: GpuNv12Processor,
     assets: UiAssets,
     state: AppState,
 
+    presenter: Rc<Presenter>,
+    view: ViewId,
+    /// What the presenter was last told to show.
+    sent_state: ViewState,
+
     stream_id: Option<u32>,
     airplay_id: Option<u64>,
-    stream_closed_at: Option<Instant>,
+    /// The phone's address, by which a returning phone is recognised.
+    phone_addr: Option<String>,
+    /// When to give up on a phone whose video stopped.
+    gone_deadline: Option<Instant>,
+    /// The session was ended by us, to get a frozen picture moving again.
+    recovering: bool,
+    watchdog: RecoveryWatchdog,
 
     // Dedicated Virtual Camera for THIS window (slot 0..3 -> "ProMirror Video" .. "ProMirror Video 4")!
     vcam_slot: usize,
-    vcam_exporter: Option<GpuVcamExporter>,
-    vcam_writer: Option<VcamShmWriter>,
     vcam_session: Option<VirtualCameraSession>,
-    vcam_native_size: Option<(u32, u32)>,
-    vcam_buf: Vec<u8>,
 
-    video_target: Option<VideoSurfaceTarget>,
-    last_prepared: Option<PreparedSurface>,
-    last_rendered_rot: i32,
-    full_range: bool,
-    last_video_dirty: bool,
     needs_redraw: bool,
-
     raw_events: Vec<Event>,
     pointer_pos: Pos2,
     modifiers: Modifiers,
     last_stat_tick: Instant,
-    rx_frames: u64,
-    out_frames: u64,
-    dropped_frames: u64,
-    late_presents: u64,
-    last_present_at: Option<Instant>,
-    pending_present_qpc: Option<(i64, i64)>,
-    dec_ms_sum: f64,
-    gpu_ms_sum: f64,
-    e2e_ms_sum: f64,
-    e2e_max_ms: f64,
-    capture_to_decode_ms_sum: f64,
-    present_dts_ms: Vec<f32>,
     last_audio_pkts: u64,
+}
+
+impl Drop for MirrorWindowSlot {
+    fn drop(&mut self) {
+        self.presenter.remove_view(self.view);
+    }
+}
+
+/// Everything a window draws its controls with. Bound to one GPU device.
+struct UiGraphics {
+    swapchain: SwapChainWrap,
+    renderer: EguiD3d11Renderer,
+    ctx: egui::Context,
+    assets: UiAssets,
+}
+
+impl UiGraphics {
+    fn new(d3d: &D3d11Context, window: &Window) -> windows::core::Result<Self> {
+        let size = window.inner_size();
+        let swapchain = SwapChainWrap::new(d3d, window_hwnd(window), size.width, size.height)?;
+        let renderer = EguiD3d11Renderer::new(d3d.device.clone(), d3d.context.clone())?;
+        // A fresh context sends all of its textures again.
+        let ctx = egui::Context::default();
+        configure_light_theme(&ctx);
+        let assets = UiAssets::load(&ctx);
+        Ok(Self { swapchain, renderer, ctx, assets })
+    }
 }
 
 impl MirrorWindowSlot {
     fn create(
         event_loop: &ActiveEventLoop,
         d3d: &D3d11Context,
+        presenter: Rc<Presenter>,
+        view: ViewId,
         cfg: AppConfig,
         title: &str,
         initial_logical: (f64, f64),
@@ -359,62 +205,108 @@ impl MirrorWindowSlot {
         }
 
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-        let hwnd = window_hwnd(&window);
-        let sz = window.inner_size();
-
-        let swapchain = SwapChainWrap::new(d3d, hwnd, sz.width, sz.height)?;
-        let transparent_ok = swapchain.is_transparent();
-        let egui_renderer = EguiD3d11Renderer::new(d3d.device.clone(), d3d.context.clone())?;
-        let mut processor = GpuNv12Processor::new(d3d.device.clone(), d3d.context.clone())?;
-        processor.set_color_grading(cfg.color_grading());
-        let egui_ctx = egui::Context::default();
-        configure_light_theme(&egui_ctx);
-        let assets = UiAssets::load(&egui_ctx);
+        let graphics = UiGraphics::new(d3d, &window)?;
+        let processor = new_processor(d3d, &cfg)?;
+        let transparent_ok = graphics.swapchain.is_transparent();
         let mut state = AppState::new(cfg, d3d.adapter_name.clone(), false, transparent_ok);
         state.vcam_slot = vcam_slot.min(VCAM_MAX_CAMERAS - 1);
+        presenter.add_view(view, processor);
 
         Ok(Self {
             window,
-            swapchain,
+            swapchain: Some(graphics.swapchain),
             output: None,
-            egui_ctx,
-            egui_renderer,
-            processor,
-            assets,
+            egui_ctx: graphics.ctx,
+            egui_renderer: graphics.renderer,
+            assets: graphics.assets,
             state,
+            presenter,
+            view,
+            sent_state: ViewState::default(),
             stream_id: None,
             airplay_id: None,
-            stream_closed_at: None,
+            phone_addr: None,
+            gone_deadline: None,
+            recovering: false,
+            watchdog: RecoveryWatchdog::default(),
             vcam_slot: vcam_slot.min(VCAM_MAX_CAMERAS - 1),
-            vcam_exporter: None,
-            vcam_writer: None,
             vcam_session: None,
-            vcam_native_size: None,
-            vcam_buf: Vec::new(),
-            video_target: None,
-            last_prepared: None,
-            last_rendered_rot: -1,
-            full_range: true,
-            last_video_dirty: false,
             needs_redraw: true,
             raw_events: Vec::with_capacity(32),
             pointer_pos: Pos2::ZERO,
             modifiers: Modifiers::NONE,
             last_stat_tick: Instant::now(),
-            rx_frames: 0,
-            out_frames: 0,
-            dropped_frames: 0,
-            late_presents: 0,
-            last_present_at: None,
-            pending_present_qpc: None,
-            dec_ms_sum: 0.0,
-            gpu_ms_sum: 0.0,
-            e2e_ms_sum: 0.0,
-            e2e_max_ms: 0.0,
-            capture_to_decode_ms_sum: 0.0,
-            present_dts_ms: Vec::with_capacity(128),
             last_audio_pkts: 0,
         })
+    }
+
+    /// Releases what belongs to a lost GPU device. The windows stay where they are.
+    fn drop_graphics(&mut self) {
+        self.destroy_output_window();
+        self.swapchain = None;
+    }
+
+    /// Makes everything again on a new device, after [`Self::drop_graphics`].
+    fn restore_graphics(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        d3d: &D3d11Context,
+    ) -> windows::core::Result<()> {
+        let graphics = UiGraphics::new(d3d, &self.window)?;
+        let processor = new_processor(d3d, &self.state.config)?;
+        self.state.transparent_window = graphics.swapchain.is_transparent();
+        self.swapchain = Some(graphics.swapchain);
+        self.egui_ctx = graphics.ctx;
+        self.egui_renderer = graphics.renderer;
+        self.assets = graphics.assets;
+        self.presenter.add_view(self.view, processor);
+        self.sent_state = ViewState::default();
+        if self.state.mirroring {
+            self.ensure_output_window(event_loop, d3d);
+        }
+        if self.vcam_session.is_some() {
+            self.start_camera_feed(d3d);
+        }
+        self.sync_view();
+        self.redraw();
+        Ok(())
+    }
+
+    /// Tells the presenter which picture this window shows, if that changed.
+    fn sync_view(&mut self) {
+        let state = ViewState {
+            stream: self.stream_id,
+            rotation: self.state.total_rotation(),
+            paused: self.state.paused,
+        };
+        if state != self.sent_state {
+            self.presenter.set_state(self.view, state);
+            self.sent_state = state;
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.needs_redraw = true;
+        self.window.request_redraw();
+    }
+
+    /// Keeps the last picture on screen while the phone may still come back.
+    fn wait_for_phone(&mut self, wait_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        self.gone_deadline = Some(deadline);
+        self.state.toast_text =
+            Some(("Mất kết nối, đang chờ iPhone kết nối lại...".into(), deadline));
+        self.redraw();
+    }
+
+    fn window_use(&self) -> WindowUse<'_> {
+        WindowUse {
+            mirroring: self.state.mirroring,
+            stream: self.stream_id,
+            usb: self.state.via_usb,
+            session: self.airplay_id,
+            addr: self.phone_addr.as_deref(),
+        }
     }
 
     fn id(&self) -> WindowId {
@@ -445,8 +337,8 @@ impl MirrorWindowSlot {
     /// Creates the dedicated clean borderless opaque Output window underneath this Preview bezel
     /// window, matching original ProMirror (`AppleMirrorForm.Owner = ContentForm`) 1:1.
     fn ensure_output_window(&mut self, event_loop: &ActiveEventLoop, d3d: &D3d11Context) {
-        if !self.swapchain.is_transparent() {
-            self.state.using_output_window = false;
+        if !self.swapchain.as_ref().is_some_and(SwapChainWrap::is_transparent) {
+            self.draw_video_here();
             return;
         }
         if let Some(out) = self.output.as_ref() {
@@ -474,19 +366,20 @@ impl MirrorWindowSlot {
         }
 
         let Ok(out_win) = event_loop.create_window(attrs) else {
-            self.state.using_output_window = false;
+            self.draw_video_here();
             return;
         };
         let out_win = Arc::new(out_win);
         let out_hwnd = window_hwnd(&out_win);
         let osz = out_win.inner_size();
-        let Ok(out_sc) = SwapChainWrap::create_hwnd_fallback(
+        let Ok(out_sc) = SwapChainWrap::for_window(
             d3d,
             out_hwnd,
             osz.width.max(64),
             osz.height.max(64),
+            self.state.config.low_latency_display,
         ) else {
-            self.state.using_output_window = false;
+            self.draw_video_here();
             return;
         };
 
@@ -500,34 +393,46 @@ impl MirrorWindowSlot {
         set_toolwindow_style(outer_hwnd, true);
         set_window_owner(outer_hwnd, out_hwnd);
 
+        self.presenter.set_output(
+            self.view,
+            Output::Window(WindowOutput {
+                swapchain: out_sc,
+                hwnd: out_hwnd,
+                _window: out_win.clone(),
+            }),
+        );
         self.output = Some(OutputWindowWrap {
             window: out_win,
-            swapchain: out_sc,
             last_bounds: (0, 0, 0, 0),
             last_left_click: None,
         });
         self.state.using_output_window = true;
-        // Free intermediate VideoSurfaceTarget VRAM since video now renders directly to Output SwapChain!
-        self.video_target = None;
         self.egui_renderer.set_user_texture(VIDEO_TEXTURE_ID, None);
-        self.sync_output_bounds(d3d);
-        self.needs_redraw = true;
-        self.window.request_redraw();
+        self.sync_output_bounds();
+        self.redraw();
+    }
+
+    /// Without a separate Output window the video is part of this one.
+    fn draw_video_here(&mut self) {
+        self.state.using_output_window = false;
+        self.presenter.set_output(self.view, Output::Texture(None));
     }
 
     fn destroy_output_window(&mut self) {
-        if self.output.is_some() {
+        if let Some(out) = self.output.take() {
+            // The present thread holds on to the window until it has let go of the swap chain.
+            out.window.set_visible(false);
             let outer_hwnd = window_hwnd(&self.window);
             set_window_owner(outer_hwnd, HWND(std::ptr::null_mut()));
             set_toolwindow_style(outer_hwnd, false);
-            self.output = None;
         }
+        self.presenter.set_output(self.view, Output::None);
         self.state.using_output_window = false;
     }
 
     /// Synchronizes the dedicated Output window's exact physical screen bounds with the Preview
     /// bezel's `video_rect` cutout (0px drift across moves, resizes, DPI, rotation, and fullscreen!).
-    fn sync_output_bounds(&mut self, d3d: &D3d11Context) {
+    fn sync_output_bounds(&mut self) {
         let Some(out) = self.output.as_mut() else {
             return;
         };
@@ -560,179 +465,54 @@ impl MirrorWindowSlot {
             set_window_bounds_exact(out_hwnd, x, y, w, h);
             if size_changed {
                 ensure_outer_above_output(outer_hwnd, out_hwnd, self.state.config.topmost);
-                out.swapchain.resize(d3d, w as u32, h as u32);
-                // Re-present latest decoded frame immediately after resize so ZERO black flash occurs!
-                if let (Some(prepared), Some(rtv)) =
-                    (self.last_prepared.as_ref(), out.swapchain.rtv.as_ref())
-                {
-                    let cur_rot = self.state.total_rotation();
-                    let _ = self.processor.render_prepared_to_rtv(
-                        prepared,
-                        rtv,
-                        out.swapchain.w,
-                        out.swapchain.h,
-                        cur_rot,
-                        self.full_range,
-                    );
-                    unsafe {
-                        let _ = out.swapchain.sc.Present(0, DXGI_PRESENT(0));
-                    }
-                }
+                // The presenter draws the current picture again at the new size.
+                self.presenter.resize(self.view, w as u32, h as u32);
             }
-        }
-    }
-
-    /// Renders the latest GPU-graded frame directly onto the dedicated Output window SwapChain
-    /// at full 60/120 FPS with ZERO egui overhead!
-    fn present_to_output(&mut self, d3d: &D3d11Context) -> bool {
-        let Some(out) = self.output.as_mut() else {
-            return false;
-        };
-        let Some(prepared) = self.last_prepared.as_ref() else {
-            return false;
-        };
-        let osz = out.window.inner_size();
-        if osz.width >= 64 && osz.height >= 64 {
-            out.swapchain.resize(d3d, osz.width, osz.height);
-        }
-        if let Some(rtv) = out.swapchain.rtv.as_ref() {
-            let cur_rot = self.state.total_rotation();
-            if self.processor.render_prepared_to_rtv(
-                prepared,
-                rtv,
-                out.swapchain.w,
-                out.swapchain.h,
-                cur_rot,
-                self.full_range,
-            ).is_err() {
-                return false;
-            }
-            let result = unsafe {
-                let hr = out.swapchain.sc.Present(0, DXGI_PRESENT(0));
-                if d3d.is_discrete {
-                    d3d.context.Flush();
-                }
-                hr
-            };
-            if result == windows::Win32::Foundation::S_OK {
-                self.record_video_present();
-                return true;
-            }
-            tracing::debug!(?result, "video Present did not submit a frame");
-        }
-        false
-    }
-
-    fn record_video_present(&mut self) {
-        let Some((capture_qpc, decoded_qpc)) = self.pending_present_qpc.take() else { return };
-        let now = Instant::now();
-        if let Some(last) = self.last_present_at {
-            let dt = now.duration_since(last);
-            let dt_ms = dt.as_secs_f64() as f32 * 1000.0;
-            if self.present_dts_ms.len() < 256 {
-                self.present_dts_ms.push(dt_ms);
-            }
-            if dt > Duration::from_millis(25) {
-                self.late_presents += 1;
-            }
-        }
-        self.last_present_at = Some(now);
-        self.out_frames += 1;
-        let e2e = qpc_delta_ms(capture_qpc, qpc_now());
-        self.e2e_ms_sum += e2e;
-        if e2e > self.e2e_max_ms {
-            self.e2e_max_ms = e2e;
-        }
-        self.capture_to_decode_ms_sum += qpc_delta_ms(capture_qpc, decoded_qpc);
-    }
-
-    /// Advertise the current native size without disrupting a camera consumer's negotiated mode.
-    fn sync_vcam_native_resolution(&mut self, nw: u32, nh: u32) {
-        if let Some(writer) = self.vcam_writer.as_ref() {
-            writer.set_native_size(nw, nh);
-        }
-        let size_changed = match self.vcam_native_size {
-            None => true,
-            Some((rw, rh)) => {
-                let old_ar = (rw as f32) / (rh.max(1) as f32);
-                let new_ar = (nw as f32) / (nh.max(1) as f32);
-                ((new_ar / old_ar) - 1.0).abs() > 0.02
-                    || rw.abs_diff(nw) > 16
-                    || rh.abs_diff(nh) > 16
-            }
-        };
-        if size_changed {
-            let _ = std::fs::write(
-                vcam_last_device_size_path(self.vcam_slot),
-                format!("{nw}x{nh}"),
-            );
-            self.vcam_native_size = Some((nw, nh));
         }
     }
 
     fn release_media(&mut self) {
         self.destroy_output_window();
-        self.last_prepared = None;
-        self.pending_present_qpc = None;
-        self.last_present_at = None;
-        self.video_target = None;
+        self.presenter.clear(self.view);
         self.egui_renderer.set_user_texture(VIDEO_TEXTURE_ID, None);
         self.assets.release_bezel();
-        self.last_rendered_rot = -1;
         self.stream_id = None;
         self.airplay_id = None;
-        self.stream_closed_at = None;
+        self.phone_addr = None;
+        self.gone_deadline = None;
+        self.recovering = false;
+        self.sync_view();
         self.stop_vcam();
     }
 
-    fn start_vcam(&mut self, d3d: &D3d11Context, cg: promirror_media::gpu_processor::ColorGrading) -> bool {
+    fn start_vcam(&mut self, d3d: &D3d11Context) -> bool {
         self.state.vcam_slot = self.vcam_slot;
-        if self.vcam_exporter.is_none() {
-            if let Ok(mut exp) = GpuVcamExporter::new(d3d.device.clone(), d3d.context.clone()) {
-                exp.set_color_grading(cg);
-                exp.set_nonblocking_readback();
-                self.vcam_exporter = Some(exp);
-            }
-        } else if let Some(exp) = self.vcam_exporter.as_mut() {
-            exp.set_color_grading(cg);
-        }
         if self.vcam_session.is_none() {
-            let writer = VcamShmWriter::open_slot(self.vcam_slot).ok();
-            if let Some(w) = writer.as_ref() {
-                let (ew, eh) = self.state.effective_video_size();
-                if let Some((fw, fh)) = fit_native_size_for_vcam(ew, eh) {
-                    w.set_native_size(fw, fh);
-                    let _ = std::fs::write(
-                        vcam_last_device_size_path(self.vcam_slot),
-                        format!("{fw}x{fh}"),
-                    );
-                    self.vcam_native_size = Some((fw, fh));
-                }
-            }
-            match VirtualCameraSession::start_slot(self.vcam_slot) {
-                Ok(s) => {
-                    self.vcam_session = Some(s);
-                    self.vcam_writer = writer;
-                    self.state.vcam_active = true;
-                    return true;
-                }
-                Err(_) => {
-                    self.state.vcam_active = false;
-                    return false;
-                }
+            let feeding = self.start_camera_feed(d3d);
+            self.vcam_session = VirtualCameraSession::start_slot(self.vcam_slot)
+                .map_err(|error| tracing::warn!(%error, slot = self.vcam_slot, "virtual camera"))
+                .ok()
+                .filter(|_| feeding);
+            if self.vcam_session.is_none() {
+                self.presenter.set_camera(self.view, None);
             }
         }
-        self.state.vcam_active = true;
+        self.state.vcam_active = self.vcam_session.is_some();
+        self.state.vcam_active
+    }
+
+    fn start_camera_feed(&mut self, d3d: &D3d11Context) -> bool {
+        let color = self.state.config.color_grading();
+        let Some(mut feed) = CameraFeed::new(d3d, self.vcam_slot, color) else { return false };
+        let (w, h) = self.state.effective_video_size();
+        feed.set_picture_size(w, h);
+        self.presenter.set_camera(self.view, Some(feed));
         true
     }
 
     fn stop_vcam(&mut self) {
-        self.vcam_writer = None;
+        self.presenter.set_camera(self.view, None);
         self.vcam_session = None;
-        self.vcam_exporter = None;
-        self.vcam_native_size = None;
-        self.vcam_buf.clear();
-        self.vcam_buf.shrink_to_fit();
         self.state.vcam_active = false;
     }
 
@@ -797,11 +577,18 @@ impl MirrorWindowSlot {
     }
 }
 
-struct PendingAirplayMeta {
-    id: u64,
+fn new_processor(d3d: &D3d11Context, cfg: &AppConfig) -> windows::core::Result<GpuNv12Processor> {
+    let mut processor = GpuNv12Processor::new(d3d.device.clone(), d3d.context.clone())?;
+    processor.set_color_grading(cfg.color_grading());
+    Ok(processor)
+}
+
+/// A phone connected over AirPlay.
+struct AirplayPhone {
     name: String,
     model: String,
     ipad: i32,
+    addr: Option<String>,
 }
 
 struct PendingUsbMeta {
@@ -810,29 +597,56 @@ struct PendingUsbMeta {
     ipad: i32,
 }
 
+/// A video stream some receiver has open.
+struct StreamInfo {
+    origin: Origin,
+    rotation: i32,
+}
+
 struct ProMirrorApp {
     session: String,
     proxy: EventLoopProxy<AppWakeEvent>,
     shared_config: AppConfig,
     slots: Vec<MirrorWindowSlot>,
 
-    // Shared GPU + Parallel Decode Pool (each window slot owns its OWN GpuNv12Processor + OWN Virtual Camera 1..4!)
-    d3d: Option<D3d11Context>,
+    // Shared GPU + Parallel Decode Pool, and the thread that puts pictures on screen
+    d3d: Option<Arc<D3d11Context>>,
     decode_pool: Option<VideoDecodePool>,
+    hub: Arc<FrameHub>,
+    presenter: Rc<Presenter>,
+    next_view: ViewId,
+    format_events: mpsc::Receiver<(u32, VideoFormat)>,
+    video_events: Option<mpsc::Receiver<VideoEvent>>,
+    /// Set while the GPU device has to be replaced.
+    graphics_due: Option<Instant>,
+    graphics_attempts: u32,
+    /// This PC has a GPU, even if software rendering stands in for it at the moment.
+    has_gpu: bool,
+    gpu_probe: Option<JoinHandle<bool>>,
+    last_gpu_probe: Instant,
 
     // Shared IPC + Audio + 32-bit iOS AirPlay Bridge + Pure-Rust 64-bit Native USB & AirPlay Hosts
     _ctrl_shm: Option<SharedControlBlock>,
     audio_ctrl: Arc<AudioControl>,
     audio_engine: Option<WasapiAudioEngine>,
     bridge: Option<BridgeClient>,
+    bridge_started: Instant,
+    bridge_generation: u32,
+    /// View of the window whose phone was last chosen to be heard.
+    heard_view: Option<ViewId>,
+    /// When to start the bridge, if it should be running and is not.
+    bridge_due: Option<Instant>,
+    bridge_backoff: RestartBackoff,
+    /// The previous bridge process on its way out.
+    bridge_closing: Option<JoinHandle<()>>,
     native_usb: Option<NativeUsbHost>,
     native_airplay: Option<NativeAirPlayHost>,
 
-    // Pending device metadata (NO ghost black windows created before first real decoded frame!)
-    pending_airplay: VecDeque<PendingAirplayMeta>,
+    // Who is connected (NO ghost black windows created before first real decoded frame!)
+    phones: BTreeMap<u64, AirplayPhone>,
     pending_usb: Option<PendingUsbMeta>,
-    stream_via_usb: HashMap<u32, bool>,
-    stream_rotations: HashMap<u32, i32>,
+    streams: HashMap<u32, StreamInfo>,
+    formats: HashMap<u32, VideoFormat>,
 
     // Driver / VCam registration background receivers
     driver_install_rx: Option<std::sync::mpsc::Receiver<Result<u32, String>>>,
@@ -841,10 +655,11 @@ struct ProMirrorApp {
     driver_poll_until: Option<Instant>,
     last_driver_poll: Instant,
 
+    metrics: LogSink,
+    awake: bool,
     start_time: Instant,
     last_housekeeping: Instant,
-    video_deadline: Option<Instant>,
-    _mmcss: MmcssGuard,
+    last_gpu_check: Instant,
 }
 
 impl ProMirrorApp {
@@ -852,6 +667,9 @@ impl ProMirrorApp {
         let session = format!("pm_v2_{}", std::process::id());
         let shared_config = AppConfig::load();
         let audio_ctrl = AudioControl::new();
+        let (hub, format_events) = FrameHub::new(proxy.clone()).expect("video wake event");
+        let presenter = Presenter::new(hub.clone(), proxy.clone());
+        let now = Instant::now();
         Self {
             session,
             proxy,
@@ -859,42 +677,77 @@ impl ProMirrorApp {
             slots: Vec::with_capacity(MAX_DEVICE_WINDOWS),
             d3d: None,
             decode_pool: None,
+            hub,
+            presenter: Rc::new(presenter),
+            next_view: 0,
+            format_events,
+            video_events: None,
+            graphics_due: None,
+            graphics_attempts: 0,
+            has_gpu: false,
+            gpu_probe: None,
+            last_gpu_probe: now,
             _ctrl_shm: None,
             audio_ctrl,
             audio_engine: None,
             bridge: None,
+            bridge_started: now,
+            bridge_generation: 0,
+            heard_view: None,
+            bridge_due: None,
+            bridge_backoff: RestartBackoff::default(),
+            bridge_closing: None,
             native_usb: None,
             native_airplay: None,
-            pending_airplay: VecDeque::new(),
+            phones: BTreeMap::new(),
             pending_usb: None,
-            stream_via_usb: HashMap::new(),
-            stream_rotations: HashMap::new(),
+            streams: HashMap::new(),
+            formats: HashMap::new(),
             driver_install_rx: None,
             vcam_register_rx: None,
             auto_driver_attempted: false,
             driver_poll_until: None,
-            last_driver_poll: Instant::now(),
-            start_time: Instant::now(),
-            last_housekeeping: Instant::now(),
-            video_deadline: None,
-            _mmcss: MmcssGuard::enter("Games"),
+            last_driver_poll: now,
+            metrics: diagnostics::metrics_log(),
+            awake: false,
+            start_time: now,
+            last_housekeeping: now,
+            last_gpu_check: now,
         }
+    }
+
+    fn create_slot(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        title: &str,
+        size: (f64, f64),
+        vcam_slot: usize,
+    ) -> windows::core::Result<MirrorWindowSlot> {
+        let d3d = self.d3d.clone().ok_or_else(windows::core::Error::empty)?;
+        self.next_view += 1;
+        MirrorWindowSlot::create(
+            event_loop,
+            &d3d,
+            self.presenter.clone(),
+            self.next_view,
+            self.shared_config.clone(),
+            title,
+            size,
+            vcam_slot,
+        )
     }
 
     fn init_runtime(&mut self, event_loop: &ActiveEventLoop) {
         let cfg = self.shared_config.clone();
-        let d3d = D3d11Context::new().expect("D3D11Context init");
+        let d3d = Arc::new(D3d11Context::new().expect("D3D11Context init"));
+        self.d3d = Some(d3d.clone());
+        self.video_events = Some(self.presenter.start(d3d.clone(), 0));
+        self.has_gpu = d3d.is_hardware;
 
         // Primary Window (Slot 0) starts on Home; hides Home automatically when Device #1 mirrors!
-        let mut primary = MirrorWindowSlot::create(
-            event_loop,
-            &d3d,
-            cfg.clone(),
-            "ProMirror",
-            (DEFAULT_HOME_W, DEFAULT_HOME_H),
-            0,
-        )
-        .expect("primary window");
+        let mut primary = self
+            .create_slot(event_loop, "ProMirror", (DEFAULT_HOME_W, DEFAULT_HOME_H), 0)
+            .expect("primary window");
         center_window_in_work_area(&primary.window);
 
         let ctrl_shm = SharedControlBlock::create_or_open(&self.session).expect("control SHM");
@@ -908,7 +761,7 @@ impl ProMirrorApp {
         let decode_pool = VideoDecodePool::start(
             video_consumer,
             d3d.mf_dxgi_manager.clone(),
-            self.proxy.clone(),
+            self.hub.clone(),
         );
 
         // Start WASAPI Audio Engine
@@ -933,58 +786,139 @@ impl ProMirrorApp {
             None
         };
 
-        let use_native_airplay =
-            cfg.airplay_enabled && std::env::var("PROMIRROR_NATIVE_AIRPLAY").as_deref() == Ok("1");
-        let prefer_pure_mdns = std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
-        let native_airplay = if use_native_airplay {
-            primary.state.bridge_ready = true;
-            Some(NativeAirPlayHost::start(
-                cfg.airplay_name.clone(),
-                cfg.airplay_resolution,
-                prefer_pure_mdns,
-                decode_pool.direct_spawner(),
-                self.audio_ctrl.clone(),
-                self.proxy.clone(),
-            ))
-        } else {
-            None
-        };
-
-        // Spawn 32-bit headless iOS AirPlay bridge ONLY when legacy AirPlay or legacy USB is needed.
-        // When Pure-Rust 64-bit USB + Pure-Rust AirPlay (or AirPlay disabled) are active,
-        // ZERO 32-bit bridge process is spawned!
-        let need_bridge = (cfg.airplay_enabled && !use_native_airplay) || !use_native_usb;
-        let bridge = if need_bridge {
-            let b = BridgeClient::spawn(
-                &self.session,
-                &cfg.airplay_name,
-                cfg.airplay_resolution,
-                cfg.airplay_enabled && !use_native_airplay,
-                !use_native_usb,
-                self.proxy.clone(),
-            )
-            .ok();
-            if b.is_none() {
-                primary.state.set_toast("Không tìm thấy promirror-bridge-x86.exe");
-            }
-            b
-        } else {
-            primary.state.bridge_ready = true;
-            None
-        };
-
         let want_vcam = cfg.vcam_enabled;
         self.slots.push(primary);
-        self.d3d = Some(d3d);
         self.decode_pool = Some(decode_pool);
         self._ctrl_shm = Some(ctrl_shm);
         self.audio_engine = Some(audio_engine);
-        self.bridge = bridge;
         self.native_usb = native_usb;
-        self.native_airplay = native_airplay;
 
+        if native_airplay_requested() {
+            self.restart_native_airplay(cfg.airplay_resolution);
+        }
+        if self.bridge_services().is_some() {
+            self.start_bridge();
+        } else if let Some(primary) = self.slots.first_mut() {
+            primary.state.bridge_ready = true;
+        }
         if want_vcam {
             self.set_vcam_enabled(true);
+        }
+    }
+
+    /// AirPlay and USB services the 32-bit bridge has to provide, or `None` if it is not needed
+    /// because the native receivers cover everything that is switched on.
+    fn bridge_services(&self) -> Option<(bool, bool)> {
+        let airplay = self.shared_config.airplay_enabled && !native_airplay_requested();
+        let usb = self.native_usb.is_none();
+        (airplay || usb).then_some((airplay, usb))
+    }
+
+    fn start_bridge(&mut self) {
+        self.bridge_due = None;
+        let Some((airplay, usb)) = self.bridge_services() else { return };
+        self.bridge_generation = self.bridge_generation % BRIDGE_GENERATIONS + 1;
+        self.bridge_started = Instant::now();
+        let spawned = BridgeClient::spawn(
+            &BridgeOptions {
+                session: &self.session,
+                airplay_name: &self.shared_config.airplay_name,
+                quality: self.shared_config.airplay_resolution,
+                airplay,
+                usb,
+                id_base: self.bridge_generation * BRIDGE_ID_RANGE,
+            },
+            self.proxy.clone(),
+        );
+        match spawned {
+            Ok(bridge) => self.bridge = Some(bridge),
+            Err(error) => {
+                tracing::error!(error, "bridge did not start");
+                if self.bridge_backoff.failures() == 0 {
+                    if let Some(primary) = self.slots.first_mut() {
+                        primary.state.set_toast("Không khởi động được promirror-bridge-x86.exe");
+                        primary.redraw();
+                    }
+                }
+                self.bridge_due =
+                    Some(Instant::now() + self.bridge_backoff.next_delay(Duration::ZERO));
+            }
+        }
+    }
+
+    /// Runs the native AirPlay receiver with the current settings, or stops it if AirPlay is off.
+    fn restart_native_airplay(&mut self, resolution: i32) {
+        if self.native_airplay.take().is_some() {
+            self.forget_airplay(false);
+        }
+        let Some(pool) = self.decode_pool.as_ref() else { return };
+        if self.shared_config.airplay_enabled {
+            self.native_airplay = Some(NativeAirPlayHost::start(
+                self.shared_config.airplay_name.clone(),
+                resolution,
+                std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1"),
+                pool.direct_spawner(),
+                self.audio_ctrl.clone(),
+                self.proxy.clone(),
+            ));
+        }
+    }
+
+    /// Ends the bridge without waiting for it. It gets a moment to say goodbye on the network.
+    fn stop_bridge(&mut self) {
+        self.bridge_due = None;
+        if let Some(bridge) = self.bridge.take() {
+            self.bridge_closing = std::thread::Builder::new()
+                .name("pm-bridge-close".into())
+                .spawn(move || drop(bridge))
+                .ok();
+            self.forget_airplay(true);
+        }
+    }
+
+    /// Closes the streams and sessions of a receiver that is gone: the bridge, which may also
+    /// have served USB, or the native AirPlay receiver. Their windows wait for the phones to come
+    /// back to the next one.
+    fn forget_airplay(&mut self, bridge: bool) {
+        let served = |id: u64| (id >= u64::from(BRIDGE_ID_RANGE)) == bridge;
+        self.phones.retain(|id, _| !served(*id));
+        let gone: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(id, info)| served(u64::from(**id)) && (bridge || !info.origin.usb))
+            .map(|(id, _)| *id)
+            .collect();
+        for slot in self.slots.iter_mut().filter(|slot| slot.state.mirroring) {
+            let lost_stream = slot.stream_id.is_some_and(|id| gone.contains(&id));
+            if lost_stream || slot.airplay_id.is_some_and(served) {
+                slot.stream_id = None;
+                slot.airplay_id = None;
+                slot.wait_for_phone(wait_for_return_ms(EndReason::Lost, false));
+            }
+        }
+        for id in gone {
+            self.close_stream(id);
+        }
+    }
+
+    fn close_stream(&mut self, id: u32) {
+        self.streams.remove(&id);
+        self.formats.remove(&id);
+        if let Some(pool) = &self.decode_pool {
+            pool.close_stream(id);
+        }
+    }
+
+    /// Starts the bridge when its time has come and the previous one has left.
+    fn supervise_bridge(&mut self) {
+        if self.bridge_closing.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.bridge_closing = None;
+        }
+        if self.bridge_closing.is_none()
+            && self.bridge.is_none()
+            && self.bridge_due.is_some_and(|due| Instant::now() >= due)
+        {
+            self.start_bridge();
         }
     }
 
@@ -1016,12 +950,8 @@ impl ProMirrorApp {
         self.audio_ctrl.set_muted(cfg.audio_muted);
         self.audio_ctrl.set_volume(cfg.audio_volume);
         for slot in &mut self.slots {
-            slot.processor.set_color_grading(cg);
-            if let Some(exp) = slot.vcam_exporter.as_mut() {
-                exp.set_color_grading(cg);
-            }
+            slot.presenter.set_color(slot.view, cg);
             slot.state.config = cfg.clone();
-            slot.last_video_dirty = true;
             slot.needs_redraw = true;
             let lvl = if cfg.topmost {
                 WindowLevel::AlwaysOnTop
@@ -1032,15 +962,13 @@ impl ProMirrorApp {
                 out.window.set_window_level(lvl);
             }
             slot.window.set_window_level(lvl);
-            if let Some(d3d) = self.d3d.as_ref() {
-                slot.sync_output_bounds(d3d);
-                if let Some(out) = slot.output.as_ref() {
-                    ensure_outer_above_output(
-                        window_hwnd(&slot.window),
-                        window_hwnd(&out.window),
-                        cfg.topmost,
-                    );
-                }
+            slot.sync_output_bounds();
+            if let Some(out) = slot.output.as_ref() {
+                ensure_outer_above_output(
+                    window_hwnd(&slot.window),
+                    window_hwnd(&out.window),
+                    cfg.topmost,
+                );
             }
             slot.window.request_redraw();
         }
@@ -1048,7 +976,6 @@ impl ProMirrorApp {
     }
 
     fn set_vcam_enabled(&mut self, enabled: bool) {
-        let cg = self.shared_config.color_grading();
         let any_mirroring = self.slots.iter().any(|s| s.state.mirroring);
         let mut any_failed = false;
 
@@ -1056,7 +983,7 @@ impl ProMirrorApp {
             if let Some(d3d) = self.d3d.as_ref() {
                 for (i, slot) in self.slots.iter_mut().enumerate() {
                     if slot.state.mirroring || (!any_mirroring && i == 0) {
-                        if !slot.start_vcam(d3d, cg) {
+                        if !slot.start_vcam(d3d) {
                             any_failed = true;
                         }
                     } else {
@@ -1078,138 +1005,200 @@ impl ProMirrorApp {
         self.sync_global_flags();
     }
 
-    /// Binds a real decoded video stream (`stream_id` with `w > 0 && h > 0`) to a window:
-    /// - If `stream_id` is already bound -> returns its slot.
-    /// - If Primary Window (Slot 0) is idle (Home/Guide) -> hides Home & uses Slot 0!
-    /// - If an existing mirroring slot lost its stream during rotation -> reuses that same slot!
-    /// - Otherwise -> spawns ONE new floating window ALREADY ready to show live video (ZERO ghost black windows!).
-    fn bind_slot_for_live_stream(
+    /// Shows every stream that has decoded a picture, and follows changes of its size.
+    fn place_streams(&mut self, event_loop: &ActiveEventLoop) {
+        if self.graphics_due.is_some() {
+            return;
+        }
+        while let Ok((id, format)) = self.format_events.try_recv() {
+            // The stream may have been closed while the message was on its way.
+            if self.hub.contains(id) {
+                self.formats.insert(id, format);
+            }
+        }
+        // A picture can be decoded before the receiver has announced its stream.
+        let known: Vec<(u32, VideoFormat)> = self
+            .formats
+            .iter()
+            .filter(|(id, _)| self.streams.contains_key(id))
+            .map(|(id, format)| (*id, *format))
+            .collect();
+        let mut need_layout = false;
+        for (id, format) in known {
+            let Some((idx, relayout)) = self.window_for_stream(event_loop, id, format) else {
+                continue;
+            };
+            need_layout |= relayout;
+            let state = &mut self.slots[idx].state;
+            state.hw_decode = format.hardware;
+            if (state.video_w, state.video_h) != (format.width, format.height) {
+                state.video_w = format.width;
+                state.video_h = format.height;
+                let ipad = i32::from(state.bezel == DeviceBezel::IPad);
+                state.bezel = classify_bezel(ipad, format.width, format.height);
+                need_layout = true;
+            }
+        }
+        if need_layout {
+            self.sync_global_flags();
+            self.auto_layout_windows();
+        }
+    }
+
+    /// Finds or opens the window for a stream. Also returns whether windows need arranging.
+    fn window_for_stream(
         &mut self,
         event_loop: &ActiveEventLoop,
         stream_id: u32,
-        w: u32,
-        h: u32,
+        format: VideoFormat,
     ) -> Option<(usize, bool)> {
-        if let Some(i) = self.slots.iter().position(|s| s.stream_id == Some(stream_id)) {
-            return Some((i, false));
-        }
-
-        let via_usb = self.stream_via_usb.get(&stream_id).copied().unwrap_or(false);
-        // The USB bridge can announce rotation before the first decoded surface arrives.
-        let rotation = self.stream_rotations.get(&stream_id).copied().unwrap_or(0);
-
-        // Reuse any mirroring slot that temporarily lost its decoder (e.g. AirPlay rotation)
-        if let Some(i) = self
-            .slots
-            .iter()
-            .position(|s| s.state.mirroring && s.stream_id.is_none() && s.state.via_usb == via_usb)
-        {
-            let slot = &mut self.slots[i];
-            slot.stream_id = Some(stream_id);
-            slot.stream_closed_at = None;
-            let rotation_changed = slot.state.stream_rotation != rotation;
-            slot.state.stream_rotation = rotation;
-            tracing::debug!(stream_id, rotation, via_usb, "replacement video stream bound");
-            return Some((i, rotation_changed));
-        }
-
-        // Reuse Primary Window if it is currently idle (Home/Guide -> hides Home automatically!)
-        let free_vcam_slot = self.allocate_free_vcam_slot();
-        let idx = if let Some(i) = self.slots.iter().position(|s| !s.state.mirroring) {
-            self.slots[i].vcam_slot = free_vcam_slot;
-            self.slots[i].state.vcam_slot = free_vcam_slot;
-            i
-        } else {
-            if self.slots.len() >= MAX_DEVICE_WINDOWS {
-                return None;
+        let info = self.streams.get(&stream_id)?;
+        let (origin, rotation) = (info.origin.clone(), info.rotation);
+        let windows: Vec<WindowUse> = self.slots.iter().map(MirrorWindowSlot::window_use).collect();
+        let placement = place_stream(&windows, stream_id, &origin);
+        let idx = match placement {
+            Placement::Bound(i) => return Some((i, false)),
+            Placement::Resume(i) => {
+                if let Some(old) = self.slots[i].stream_id {
+                    self.close_stream(old);
+                }
+                let slot = &mut self.slots[i];
+                slot.stream_id = Some(stream_id);
+                // The older receiver does not say whose stream it is; it is still the same phone.
+                slot.airplay_id = origin.session.or(slot.airplay_id);
+                slot.phone_addr = origin.addr.or(slot.phone_addr.take());
+                slot.recovering = false;
+                let waited_until = slot.gone_deadline.take();
+                // Take down the notice that we are waiting for this phone, and only that one.
+                slot.state.toast_text.take_if(|(_, until)| Some(*until) == waited_until);
+                let turned = slot.state.stream_rotation != rotation;
+                slot.state.stream_rotation = rotation;
+                slot.sync_view();
+                slot.redraw();
+                tracing::info!(stream_id, rotation, window = i, "phone's next stream shown");
+                self.refocus_audio(i);
+                return Some((i, turned));
             }
-            let d3d = self.d3d.as_ref()?;
-            let num = self.slots.len() + 1;
-            let init_sz = if w > h { (820.0, 480.0) } else { (440.0, 820.0) };
-            let mut slot = MirrorWindowSlot::create(
-                event_loop,
-                d3d,
-                self.shared_config.clone(),
-                &format!("ProMirror #{num}"),
-                init_sz,
-                free_vcam_slot,
-            )
-            .ok()?;
-            if let Some(first) = self.slots.first() {
-                slot.state.bridge_ready = first.state.bridge_ready;
-                slot.state.airplay_ok = first.state.airplay_ok;
-                slot.state.usb_service_ok = first.state.usb_service_ok;
+            // Reuse the Primary Window while it shows Home or the USB guide.
+            Placement::Idle(i) => {
+                let camera = self.allocate_free_vcam_slot();
+                self.slots[i].vcam_slot = camera;
+                self.slots[i].state.vcam_slot = camera;
+                i
             }
-            self.slots.push(slot);
-            self.slots.len() - 1
+            Placement::New => {
+                if self.slots.len() >= MAX_DEVICE_WINDOWS {
+                    return None;
+                }
+                let camera = self.allocate_free_vcam_slot();
+                let title = format!("ProMirror #{}", self.slots.len() + 1);
+                let size =
+                    if format.width > format.height { (820.0, 480.0) } else { (440.0, 820.0) };
+                let mut slot = match self.create_slot(event_loop, &title, size, camera) {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        tracing::error!(%error, "no window for another phone");
+                        // Not tried again until the phone sends a different picture size.
+                        self.formats.remove(&stream_id);
+                        return None;
+                    }
+                };
+                if let Some(first) = self.slots.first() {
+                    slot.state.bridge_ready = first.state.bridge_ready;
+                    slot.state.airplay_ok = first.state.airplay_ok;
+                    slot.state.usb_service_ok = first.state.usb_service_ok;
+                }
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
         };
 
-        // Attach pending AirPlay / USB metadata to this live slot
+        // A receiver that does not say whose stream it is: take the phone nobody shows yet.
+        let session = origin.session.or_else(|| {
+            let shown = |id| self.slots.iter().any(|s| s.airplay_id == Some(id));
+            self.phones.keys().copied().find(|id| !origin.usb && !shown(*id))
+        });
+        let (name, model, ipad) = if origin.usb {
+            self.pending_usb.take().map(|usb| (usb.name, usb.model, usb.ipad))
+        } else {
+            session
+                .and_then(|id| self.phones.get(&id))
+                .map(|phone| (phone.name.clone(), phone.model.clone(), phone.ipad))
+        }
+        .unwrap_or_default();
+
         let slot = &mut self.slots[idx];
         slot.stream_id = Some(stream_id);
-        slot.stream_closed_at = None;
-        slot.state.via_usb = via_usb;
+        slot.airplay_id = session;
+        slot.phone_addr = origin.addr;
+        slot.gone_deadline = None;
+        slot.recovering = false;
+        slot.state.via_usb = origin.usb;
         slot.state.mirroring = true;
         slot.state.page = ScreenPage::Mirroring;
         slot.state.mirror_settings_sub = None;
         slot.state.user_rotation = 0;
+        slot.state.paused = false;
         slot.state.stream_rotation = rotation;
-        slot.state.video_w = w;
-        slot.state.video_h = h;
-        tracing::debug!(stream_id, rotation, via_usb, w, h, "video stream bound");
-
-        if via_usb {
-            if let Some(meta) = self.pending_usb.take() {
-                if !meta.name.is_empty() {
-                    slot.state.device_name = meta.name.clone();
-                    slot.window.set_title(&format!("ProMirror - {} (USB)", meta.name));
-                }
-                if !meta.model.is_empty() {
-                    slot.state.device_model = meta.model;
-                }
-                slot.state.bezel = classify_bezel(meta.ipad, w, h);
-            } else {
-                slot.state.bezel = classify_bezel(0, w, h);
-            }
-        } else if let Some(meta) = self.pending_airplay.pop_front() {
-            slot.airplay_id = Some(meta.id);
-            if !meta.name.is_empty() {
-                slot.state.device_name = meta.name.clone();
-                slot.window.set_title(&format!("ProMirror - {}", meta.name));
-            }
-            if !meta.model.is_empty() {
-                slot.state.device_model = meta.model;
-            }
-            slot.state.bezel = classify_bezel(meta.ipad, w, h);
-        } else {
-            slot.state.bezel = classify_bezel(0, w, h);
+        slot.state.video_w = format.width;
+        slot.state.video_h = format.height;
+        slot.state.bezel = classify_bezel(ipad, format.width, format.height);
+        if !name.is_empty() {
+            let suffix = if origin.usb { " (USB)" } else { "" };
+            slot.window.set_title(&format!("ProMirror - {name}{suffix}"));
+            slot.state.device_name = name;
         }
+        if !model.is_empty() {
+            slot.state.device_model = model;
+        }
+        slot.sync_view();
+        tracing::info!(stream_id, rotation, usb = origin.usb, ?format, window = idx, "stream shown");
 
         // Spawn dedicated 100% clean borderless Output window beneath the Preview bezel!
         if let Some(d3d) = self.d3d.as_ref() {
-            self.slots[idx].ensure_output_window(event_loop, d3d);
-        }
-
-        // If Virtual Camera is ON, immediately bind this device to its OWN dedicated Camera #1..#4!
-        if self.shared_config.vcam_enabled {
-            if let Some(d3d) = self.d3d.as_ref() {
-                let cg = self.shared_config.color_grading();
-                let _ = self.slots[idx].start_vcam(d3d, cg);
+            let slot = &mut self.slots[idx];
+            slot.ensure_output_window(event_loop, d3d);
+            // If Virtual Camera is ON, immediately bind this device to its OWN dedicated Camera #1..#4!
+            if self.shared_config.vcam_enabled {
+                slot.start_vcam(d3d);
             }
         }
 
         let only_one = self.slots.iter().filter(|s| s.state.mirroring).count() == 1;
         if self.slots[idx].state.config.auto_fullscreen && only_one {
-            self.slots[idx].state.fullscreen = true;
-            self.slots[idx]
-                .window
-                .set_fullscreen(Some(Fullscreen::Borderless(None)));
-            if let Some(d3d) = self.d3d.as_ref() {
-                self.slots[idx].sync_output_bounds(d3d);
-            }
+            let slot = &mut self.slots[idx];
+            slot.state.fullscreen = true;
+            slot.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            slot.sync_output_bounds();
         }
-
+        self.refocus_audio(idx);
         Some((idx, true))
+    }
+
+    /// Makes the phone in window `idx` the one that is heard.
+    fn focus_audio(&mut self, idx: usize) {
+        let slot = &self.slots[idx];
+        self.heard_view = Some(slot.view);
+        let Some(stream) = slot.stream_id else { return };
+        if stream < BRIDGE_ID_RANGE {
+            self.audio_ctrl.set_focus(stream);
+            return;
+        }
+        self.audio_ctrl.set_focus(BRIDGE_SOURCE);
+        if let (Some(session), Some(bridge)) = (slot.airplay_id, self.bridge.as_ref()) {
+            bridge.set_audio_focus(session);
+        }
+    }
+
+    /// Repeats the choice after the stream in window `idx` changed, if that window was chosen or
+    /// the user is in it. The receiver knows nothing about the phone's earlier stream.
+    fn refocus_audio(&mut self, idx: usize) {
+        let slot = &self.slots[idx];
+        if self.heard_view == Some(slot.view)
+            || slot.window.has_focus()
+            || slot.output.as_ref().is_some_and(|o| o.window.has_focus()) {
+            self.focus_audio(idx);
+        }
     }
 
     fn poll_bridge_events(&mut self) {
@@ -1372,23 +1361,19 @@ impl ProMirrorApp {
         for ev in pending {
             match ev {
                 BridgeEvent::Exited => {
-                    while let Some(idx) = self.slots.iter().position(|slot| slot.state.mirroring) {
-                        self.disconnect_slot_index(idx, false);
-                    }
-                    self.pending_airplay.clear();
-                    self.pending_usb = None;
-                    let streams = std::mem::take(&mut self.stream_via_usb);
-                    self.stream_rotations.clear();
-                    if let Some(pool) = &self.decode_pool {
-                        for id in streams.into_keys() {
-                            pool.close_stream(id);
-                        }
-                    }
+                    let uptime = self.bridge_started.elapsed();
+                    let delay = self.bridge_backoff.next_delay(uptime);
+                    tracing::error!(?uptime, ?delay, "bridge stopped unexpectedly; restarting");
+                    self.stop_bridge();
+                    self.bridge_due = Some(Instant::now() + delay);
+                    let native_usb_ok = self.native_usb.is_some();
                     for slot in &mut self.slots {
                         slot.state.bridge_ready = false;
                         slot.state.airplay_ok = false;
-                        slot.state.usb_service_ok = false;
-                        slot.state.set_toast("Dịch vụ AirPlay và USB đã dừng");
+                        slot.state.usb_service_ok = native_usb_ok;
+                        if !slot.state.mirroring {
+                            slot.state.set_toast("Dịch vụ AirPlay bị dừng, đang tự khởi động lại...");
+                        }
                         slot.needs_redraw = true;
                     }
                 }
@@ -1419,28 +1404,34 @@ impl ProMirrorApp {
                     connected,
                     connect_type,
                     name,
+                    addr,
+                    reason,
                 } => {
                     if !connected {
                         // Handle disconnect on BOTH mirror channel (type 1) and control channel (type 0)!
-                        self.pending_airplay.retain(|p| p.id != id);
+                        self.phones.remove(&id);
                         if let Some(idx) =
                             self.slots.iter().position(|s| s.airplay_id == Some(id))
                         {
-                            self.disconnect_slot_index(idx, false);
-                            need_layout = true;
+                            let slot = &mut self.slots[idx];
+                            let wait = wait_for_return_ms(reason, slot.recovering);
+                            tracing::info!(id, ?reason, wait, "phone disconnected");
+                            if wait > 0 {
+                                slot.airplay_id = None;
+                                slot.wait_for_phone(wait);
+                            } else {
+                                self.disconnect_slot_index(idx, false);
+                                need_layout = true;
+                            }
                         }
                     } else if connect_type == 1 {
-                        // Store pending metadata; window spawns ONLY when first real video frame arrives!
-                        if !self.slots.iter().any(|s| s.airplay_id == Some(id))
-                            && !self.pending_airplay.iter().any(|p| p.id == id)
-                        {
-                            self.pending_airplay.push_back(PendingAirplayMeta {
-                                id,
-                                name,
-                                model: String::new(),
-                                ipad: 0,
-                            });
-                        }
+                        // Remembered only; a window opens when the first real picture arrives!
+                        self.phones.entry(id).or_insert(AirplayPhone {
+                            name,
+                            model: String::new(),
+                            ipad: 0,
+                            addr,
+                        });
                     }
                 }
                 BridgeEvent::AirplayWindow {
@@ -1450,55 +1441,56 @@ impl ProMirrorApp {
                     ipad,
                     model,
                 } => {
+                    if let Some(phone) = self.phones.get_mut(&id) {
+                        if !model.is_empty() {
+                            phone.model = model.clone();
+                        }
+                        phone.ipad = ipad;
+                    }
                     if let Some(slot) = self.slots.iter_mut().find(|s| s.airplay_id == Some(id)) {
                         if !model.is_empty() {
                             slot.state.device_model = model;
                         }
+                        // The window takes its new shape when the first picture of that size
+                        // has been decoded, in one step with the picture.
                         slot.state.bezel = classify_bezel(ipad, w, h);
-                        if w > 0 && h > 0 && (slot.state.video_w != w || slot.state.video_h != h) {
-                            slot.state.video_w = w;
-                            slot.state.video_h = h;
-                            slot.needs_redraw = true;
-                            need_layout = true;
-                        }
-                    } else if let Some(p) = self.pending_airplay.iter_mut().find(|p| p.id == id) {
-                        if !model.is_empty() {
-                            p.model = model;
-                        }
-                        p.ipad = ipad;
+                        slot.needs_redraw = true;
                     }
                 }
-                BridgeEvent::StreamOpen { stream_id, via_usb } => {
-                    self.stream_via_usb.insert(stream_id, via_usb);
+                BridgeEvent::StreamOpen { stream_id, via_usb, session } => {
+                    let addr = session
+                        .and_then(|id| self.phones.get(&id))
+                        .and_then(|phone| phone.addr.clone());
+                    let origin = Origin { usb: via_usb, session, addr };
+                    self.streams.insert(stream_id, StreamInfo { origin, rotation: 0 });
                 }
                 BridgeEvent::StreamClose { stream_id } => {
-                    self.stream_via_usb.remove(&stream_id);
-                    self.stream_rotations.remove(&stream_id);
-                    if let Some(pool) = &self.decode_pool {
-                        pool.close_stream(stream_id);
-                    }
+                    self.close_stream(stream_id);
                     if let Some(idx) = self.slots.iter().position(|s| s.stream_id == Some(stream_id))
                     {
-                        if self.slots[idx].airplay_id.is_none() && !self.slots[idx].state.via_usb {
+                        let slot = &mut self.slots[idx];
+                        if slot.recovering {
+                            slot.stream_id = None;
+                            slot.wait_for_phone(wait_for_return_ms(EndReason::Closed, true));
+                        } else if slot.airplay_id.is_none() && !slot.state.via_usb {
                             self.disconnect_slot_index(idx, false);
                             need_layout = true;
                         } else {
-                            // Wait at most 450ms for a rotation replacement stream; otherwise auto-close!
-                            self.slots[idx].stream_id = None;
-                            self.slots[idx].stream_closed_at = Some(Instant::now());
+                            // A turning phone opens its next stream at once.
+                            slot.stream_id = None;
+                            slot.gone_deadline = Some(Instant::now() + STREAM_SWAP);
                         }
                     }
                 }
                 BridgeEvent::StreamRot { stream_id, rot } => {
-                    if self.stream_via_usb.contains_key(&stream_id) {
+                    if let Some(info) = self.streams.get_mut(&stream_id) {
                         let r = rot.rem_euclid(4);
-                        self.stream_rotations.insert(stream_id, r);
+                        info.rotation = r;
                         let slot = self.slots.iter_mut().find(|slot| slot.stream_id == Some(stream_id));
                         tracing::debug!(stream_id, rotation = r, bound = slot.is_some(), "stream rotation received");
                         if let Some(slot) = slot {
                             if slot.state.stream_rotation != r {
                                 slot.state.stream_rotation = r;
-                                slot.last_video_dirty = true;
                                 slot.needs_redraw = true;
                                 need_layout = true;
                             }
@@ -1619,8 +1611,11 @@ impl ProMirrorApp {
                             if let Some(idx) =
                                 self.slots.iter().position(|s| s.state.mirroring && s.state.via_usb)
                             {
-                                self.disconnect_slot_index(idx, false);
-                                need_layout = true;
+                                // Unless the cable service was only restarted to fix the picture.
+                                if !self.slots[idx].recovering {
+                                    self.disconnect_slot_index(idx, false);
+                                    need_layout = true;
+                                }
                             } else if let Some(primary) = self.slots.first_mut() {
                                 primary.state.usb_state_code = 0;
                                 primary.state.usb_stage = UsbGuideStage::WaitingCable;
@@ -1677,196 +1672,144 @@ impl ProMirrorApp {
         }
     }
 
-    /// Presents ready frames and briefly spaces bursts that would otherwise arrive back-to-back.
-    fn drain_decoded_frames(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(pool) = &self.decode_pool else { return };
-        let (ready, deadline) = pool.take_ready(&self.stream_via_usb, Instant::now());
-        self.video_deadline = deadline;
-        let mut need_layout = false;
-
-        for ready in ready {
-            let ev = ready.frame;
-            let sid = ev.stream_id;
-            if ev.visible_w == 0 || ev.visible_h == 0 {
-                continue;
-            }
-            let Some((idx, is_new_slot)) =
-                self.bind_slot_for_live_stream(event_loop, sid, ev.visible_w, ev.visible_h)
-            else {
-                continue;
+    fn poll_video_events(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(events) = self.video_events.as_ref() else { return };
+        for event in events.try_iter() {
+            let view = match &event {
+                VideoEvent::DeviceLost => {
+                    tracing::error!("GPU device lost; making a new one");
+                    self.graphics_due.get_or_insert_with(Instant::now);
+                    continue;
+                }
+                VideoEvent::Texture { view, .. }
+                | VideoEvent::Drawn { view }
+                | VideoEvent::Screenshot { view, .. }
+                | VideoEvent::OutputFailed { view } => *view,
             };
-            if is_new_slot {
-                need_layout = true;
-            }
-
-            let slot = &mut self.slots[idx];
-            slot.rx_frames += ready.received;
-            slot.dropped_frames += ready.dropped;
-            slot.dec_ms_sum += ready.decode_ms;
-            slot.full_range = ev.full_range;
-            slot.state.hw_decode = ev.hw_active;
-
-            if slot.state.video_w != ev.visible_w || slot.state.video_h != ev.visible_h {
-                slot.state.video_w = ev.visible_w;
-                slot.state.video_h = ev.visible_h;
-                slot.state.bezel = classify_bezel(
-                    if slot.state.bezel == DeviceBezel::IPad {
-                        1
-                    } else {
-                        0
-                    },
-                    ev.visible_w,
-                    ev.visible_h,
-                );
-                need_layout = true;
-            }
-
-            if !slot.state.paused {
-                let tg = Instant::now();
-                if let Ok(prepared) = slot.processor.prepare_surface(&ev.surface) {
-                    slot.last_prepared = Some(prepared);
-                    if slot.pending_present_qpc.replace((ev.capture_qpc, ev.decoded_qpc)).is_some() {
-                        slot.dropped_frames += 1;
-                    }
-                    slot.last_video_dirty = true;
-                    if !slot.state.using_output_window {
-                        slot.needs_redraw = true;
-                    }
-                    slot.gpu_ms_sum += tg.elapsed().as_secs_f64() * 1000.0;
+            let Some(slot) = self.slots.iter_mut().find(|slot| slot.view == view) else { continue };
+            match event {
+                VideoEvent::Texture { srv, .. } => {
+                    slot.egui_renderer.set_user_texture(VIDEO_TEXTURE_ID, Some(srv));
                 }
+                VideoEvent::Screenshot { result, .. } => slot.state.set_toast(match result {
+                    Ok(path) => format!(
+                        "Đã lưu ảnh: {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    Err(error) => format!("Lỗi chụp ảnh: {error}"),
+                }),
+                VideoEvent::OutputFailed { .. } => {
+                    if let (Some(d3d), true) = (self.d3d.as_ref(), slot.state.mirroring) {
+                        tracing::warn!(view, "video window stopped working; opening it again");
+                        slot.destroy_output_window();
+                        slot.ensure_output_window(event_loop, d3d);
+                    }
+                }
+                VideoEvent::Drawn { .. } | VideoEvent::DeviceLost => {}
             }
+            slot.redraw();
         }
+    }
 
-        // Update dedicated Output window SwapChain (direct 60/120 FPS, ZERO egui overhead!)
-        // + fallback VRAM texture + EACH SLOT'S OWN dedicated Virtual Camera (Camera 1..4)!
-        if let Some(d3d) = self.d3d.as_ref() {
+    /// Replaces the GPU device after a driver reset, update or removal, and everything made on
+    /// it. The phones stay connected.
+    fn rebuild_graphics(&mut self, event_loop: &ActiveEventLoop) {
+        // Swap chains of the lost device have to be gone before their windows get new ones.
+        self.presenter.stop();
+        self.hub.clear();
+        for slot in &mut self.slots {
+            slot.drop_graphics();
+        }
+        self.graphics_attempts += 1;
+        let settle = self.graphics_attempts > GPU_REBUILD_ATTEMPTS;
+        let made = D3d11Context::new()
+            .ok()
+            // While a driver is being installed only the software renderer is on offer.
+            .filter(|d3d| !d3d.is_lost() && (d3d.is_hardware || !self.has_gpu || settle));
+        let restored = made.is_some_and(|d3d| {
+            let d3d = Arc::new(d3d);
+            let manager = d3d.mf_dxgi_manager.clone();
+            let generation = self.decode_pool.as_ref().map_or(0, |p| p.replace_device(manager));
+            self.video_events = Some(self.presenter.start(d3d.clone(), generation));
+            let mut ok = true;
             for slot in &mut self.slots {
-                let cur_rot = slot.state.total_rotation();
-                if slot.last_video_dirty || cur_rot != slot.last_rendered_rot {
-                    let dims_opt = slot.last_prepared.as_ref().map(|p| {
-                        if cur_rot % 2 == 1 {
-                            (p.visible_height, p.visible_width)
-                        } else {
-                            (p.visible_width, p.visible_height)
-                        }
-                    });
-                    if let Some((ew, eh)) = dims_opt {
-                        if slot.state.using_output_window && slot.output.is_some() {
-                            // Fast zero-overhead direct present onto dedicated clean Output window!
-                            slot.present_to_output(d3d);
-                        } else if let Some(prepared) = slot.last_prepared.as_ref() {
-                            // Fallback single-window path
-                            let need_new = slot
-                                .video_target
-                                .as_ref()
-                                .map(|t| t.width != ew || t.height != eh)
-                                .unwrap_or(true);
-                            if need_new {
-                                if let Ok(tgt) = VideoSurfaceTarget::new(&d3d.device, ew, eh) {
-                                    slot.egui_renderer
-                                        .set_user_texture(VIDEO_TEXTURE_ID, Some(tgt.srv.clone()));
-                                    slot.video_target = Some(tgt);
-                                }
-                            }
-                            if let Some(tgt) = slot.video_target.as_ref() {
-                                let _ = slot.processor.render_prepared_to_rtv(
-                                    prepared,
-                                    &tgt.rtv,
-                                    tgt.width,
-                                    tgt.height,
-                                    cur_rot,
-                                    slot.full_range,
-                                );
-                            }
-                            slot.needs_redraw = true;
-                            slot.window.request_redraw();
-                        }
-
-                        // Export directly to THIS window's dedicated Virtual Camera (ProMirror Video #1..#4)!
-                        if slot.vcam_session.is_some() {
-                            if let Some((nw, nh)) = fit_native_size_for_vcam(ew, eh) {
-                                slot.sync_vcam_native_resolution(nw, nh);
-                            }
-                            if let (Some(prepared), Some(writer), Some(exp)) = (
-                                slot.last_prepared.as_ref(),
-                                slot.vcam_writer.as_mut(),
-                                slot.vcam_exporter.as_mut(),
-                            ) {
-                                if let Some((cw, ch, cfmt)) = writer.consumer_requested_mode(2000.0) {
-                                    let vw = cw.clamp(64, 2560);
-                                    let vh = ch.clamp(64, 2560);
-                                    if let Ok((ow, oh, stride)) = exp.export_prepared(
-                                        prepared,
-                                        vw,
-                                        vh,
-                                        cur_rot,
-                                        slot.full_range,
-                                        cfmt,
-                                        &mut slot.vcam_buf,
-                                    ) {
-                                        writer.publish_frame(
-                                            ow,
-                                            oh,
-                                            stride,
-                                            cfmt,
-                                            slot.full_range,
-                                            (qpc_now() & 0x7FFF_FFFF_FFFF_FFFF) as i64,
-                                            &slot.vcam_buf,
-                                        );
-                                    }
-                                } else if writer.is_consumer_active(2000.0) {
-                                    let (vw, vh) =
-                                        fit_native_size_for_vcam(ew, eh).unwrap_or((1920, 1080));
-                                    if let Ok((ow, oh, stride)) = exp.export_prepared(
-                                        prepared,
-                                        vw,
-                                        vh,
-                                        cur_rot,
-                                        slot.full_range,
-                                        VCAM_FMT_NV12,
-                                        &mut slot.vcam_buf,
-                                    ) {
-                                        writer.publish_frame(
-                                            ow,
-                                            oh,
-                                            stride,
-                                            VCAM_FMT_NV12,
-                                            slot.full_range,
-                                            (qpc_now() & 0x7FFF_FFFF_FFFF_FFFF) as i64,
-                                            &slot.vcam_buf,
-                                        );
-                                    }
-                                } else {
-                                    writer.heartbeat();
-                                }
-                            }
-                        }
-
-                        slot.last_rendered_rot = cur_rot;
-                        slot.last_video_dirty = false;
-                    }
+                if let Err(error) = slot.restore_graphics(event_loop, &d3d) {
+                    tracing::warn!(%error, "window not restored on the new GPU device");
+                    ok = false;
                 }
             }
+            self.has_gpu |= d3d.is_hardware;
+            self.d3d = Some(d3d);
+            ok
+        });
+        if restored {
+            self.hub.pictures_lost();
+            tracing::info!(attempts = self.graphics_attempts, "graphics restored");
+            self.graphics_due = None;
+            self.graphics_attempts = 0;
+        } else {
+            self.graphics_due = Some(Instant::now() + Duration::from_secs(1));
         }
+    }
 
-        if need_layout {
-            self.sync_global_flags();
-            self.auto_layout_windows();
+    /// Gets frozen pictures moving again: asks the phone for a keyframe, then for a new session.
+    fn recover_frozen_video(&mut self) {
+        let now_ms = (now_ns() / 1_000_000) as u64;
+        for slot in &mut self.slots {
+            let Some(stream) = slot.stream_id else { continue };
+            let Some(health) = self.hub.health(stream) else { continue };
+            let frozen_since = health.frozen_since_ms();
+            let mut action = slot.watchdog.poll(now_ms, frozen_since);
+            if health.take_keyframe_wish() && frozen_since.is_none() {
+                action = Some(RecoveryAction::RequestKeyframe);
+            }
+            let session = slot.airplay_id.filter(|_| stream >= BRIDGE_ID_RANGE);
+            match action {
+                None => {}
+                Some(RecoveryAction::RequestKeyframe) => {
+                    if let (Some(session), Some(bridge)) = (session, self.bridge.as_ref()) {
+                        tracing::warn!(session, "asking the phone for a keyframe");
+                        bridge.request_keyframe(session);
+                    }
+                }
+                Some(RecoveryAction::Reconnect) => {
+                    tracing::warn!(stream, "picture frozen; ending the session so it can restart");
+                    match (slot.state.via_usb, &self.native_usb, &self.native_airplay) {
+                        (true, Some(usb), _) => usb.restart(),
+                        (true, None, _) => {
+                            if let Some(bridge) = &self.bridge {
+                                bridge.restart_usb();
+                            }
+                        }
+                        (false, _, Some(native)) if stream < BRIDGE_ID_RANGE => {
+                            if let Some(id) = slot.airplay_id {
+                                native.disconnect(id);
+                            }
+                        }
+                        _ => match (session, self.bridge.as_ref()) {
+                            (Some(session), Some(bridge)) => bridge.disconnect_id(session),
+                            _ => continue,
+                        },
+                    }
+                    slot.recovering = true;
+                    slot.state.set_toast("Hình bị đứng, đang kết nối lại...");
+                    slot.redraw();
+                }
+            }
         }
     }
 
     fn update_telemetry_and_timers(&mut self) {
-        // Auto-close any mirroring window whose H.264 stream ended > 450ms ago without replacement
-        let mut expired: Vec<usize> = Vec::new();
-        for (i, slot) in self.slots.iter().enumerate() {
-            if slot.state.mirroring && slot.stream_id.is_none() {
-                if let Some(t) = slot.stream_closed_at {
-                    if t.elapsed() >= Duration::from_millis(450) {
-                        expired.push(i);
-                    }
-                }
-            }
-        }
+        // Close windows whose phone stopped sending video and did not come back in time
+        let now = Instant::now();
+        let expired: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.state.mirroring && slot.stream_id.is_none())
+            .filter(|(_, slot)| slot.gone_deadline.is_some_and(|deadline| now >= deadline))
+            .map(|(i, _)| i)
+            .collect();
         if !expired.is_empty() {
             for idx in expired.into_iter().rev() {
                 self.disconnect_slot_index(idx, false);
@@ -1874,139 +1817,30 @@ impl ProMirrorApp {
             self.auto_layout_windows();
         }
 
+        let mirroring = self.slots.iter().any(|s| s.state.mirroring);
+        if mirroring != self.awake {
+            self.awake = mirroring;
+            keep_awake(mirroring);
+        }
+
+        let engine = self.d3d.as_ref().map_or("D3D11VA", |d| d.hw_engine_name());
         for slot in &mut self.slots {
             let elapsed = slot.last_stat_tick.elapsed();
-            if elapsed >= Duration::from_secs(1) {
-                let s = elapsed.as_secs_f64();
-                slot.state.fps_rx = (slot.rx_frames as f64 / s) as f32;
-                slot.state.fps_out = (slot.out_frames as f64 / s) as f32;
-                slot.state.dec_ms = (slot.dec_ms_sum / (slot.rx_frames.max(1) as f64)) as f32;
-                slot.state.gpu_ms = (slot.gpu_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
-                slot.state.e2e_ms = (slot.e2e_ms_sum / (slot.out_frames.max(1) as f64)) as f32;
-                if slot.state.mirroring {
-                    let capture_to_decode_ms =
-                        slot.capture_to_decode_ms_sum / slot.out_frames.max(1) as f64;
-                    let decode_to_submit_ms = f64::from(slot.state.e2e_ms) - capture_to_decode_ms;
-
-                    // Compute inter-frame pacing stats (min / p99 / max ms & 1% low FPS)
-                    let (dt_min, dt_p99, dt_max, fps_1p_low) = if !slot.present_dts_ms.is_empty() {
-                        slot.present_dts_ms
-                            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                        let len = slot.present_dts_ms.len();
-                        let mn = slot.present_dts_ms[0];
-                        let p99 = slot.present_dts_ms[((len as f32 * 0.99) as usize).min(len - 1)];
-                        let mx = slot.present_dts_ms[len - 1];
-                        let low = if p99 > 0.1 { 1000.0 / p99 } else { 0.0 };
-                        (mn, p99, mx, low)
-                    } else {
-                        (0.0, 0.0, 0.0, 0.0)
-                    };
-
-                    let a_pkts_now = self
-                        .audio_ctrl
-                        .telemetry
-                        .packets_received
-                        .load(Ordering::Relaxed);
-                    let a_pkts_delta = a_pkts_now.saturating_sub(slot.last_audio_pkts);
-                    slot.last_audio_pkts = a_pkts_now;
-                    let a_rate = self
-                        .audio_ctrl
-                        .telemetry
-                        .in_sample_rate
-                        .load(Ordering::Relaxed);
-                    let a_under = self.audio_ctrl.telemetry.underruns.load(Ordering::Relaxed);
-                    let a_over = self.audio_ctrl.telemetry.overruns.load(Ordering::Relaxed);
-                    let a_buf_ms = self
-                        .audio_ctrl
-                        .telemetry
-                        .buffer_ms_x10
-                        .load(Ordering::Relaxed) as f32
-                        / 10.0;
-
-                    tracing::debug!(
-                        stream_id = ?slot.stream_id,
-                        usb = slot.state.via_usb,
-                        decoded_fps = slot.state.fps_rx,
-                        submitted_fps = slot.state.fps_out,
-                        dropped = slot.dropped_frames,
-                        gaps_over_25ms = slot.late_presents,
-                        capture_to_submit_ms = slot.state.e2e_ms,
-                        capture_to_decode_ms,
-                        decode_to_submit_ms,
-                        "video statistics"
-                    );
-
-                    // Append 1 lightweight telemetry line/sec to %LOCALAPPDATA%\ProMirror\live_metrics.log
-                    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-                        let dir = PathBuf::from(local_app).join("ProMirror");
-                        let _ = std::fs::create_dir_all(&dir);
-                        let path = dir.join("live_metrics.log");
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                        {
-                            use std::io::Write as _;
-                            let ts = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let _ = writeln!(
-                                f,
-                                "ts={ts} dev=\"{}\" via={} res={}x{} rot={} hw={} rx_fps={:.1} out_fps={:.1} low1p={:.1} dt_min={:.2} dt_p99={:.2} dt_max={:.2} dec_ms={:.2} gpu_ms={:.2} c2d_ms={:.2} d2s_ms={:.2} e2e_avg={:.2} e2e_max={:.2} drop={} late25={} aud_hz={} aud_pkts={} aud_buf={:.1}ms und={} ovr={}",
-                                slot.state.device_name,
-                                if slot.state.via_usb { "usb-rust" } else { "airplay" },
-                                slot.state.video_w,
-                                slot.state.video_h,
-                                slot.state.total_rotation(),
-                                if slot.state.hw_decode {
-                                    self.d3d.as_ref().map(|d| d.hw_engine_name()).unwrap_or("D3D11VA")
-                                } else {
-                                    "SW"
-                                },
-                                slot.state.fps_rx,
-                                slot.state.fps_out,
-                                fps_1p_low,
-                                dt_min,
-                                dt_p99,
-                                dt_max,
-                                slot.state.dec_ms,
-                                slot.state.gpu_ms,
-                                capture_to_decode_ms,
-                                decode_to_submit_ms,
-                                slot.state.e2e_ms,
-                                slot.e2e_max_ms,
-                                slot.dropped_frames,
-                                slot.late_presents,
-                                a_rate,
-                                a_pkts_delta,
-                                a_buf_ms,
-                                a_under,
-                                a_over,
-                            );
-                        }
-                    }
-                }
-                if let Some(writer) = slot.vcam_writer.as_ref() {
-                    writer.heartbeat();
-                }
-                slot.rx_frames = 0;
-                slot.out_frames = 0;
-                slot.dropped_frames = 0;
-                slot.late_presents = 0;
-                slot.dec_ms_sum = 0.0;
-                slot.gpu_ms_sum = 0.0;
-                slot.e2e_ms_sum = 0.0;
-                slot.e2e_max_ms = 0.0;
-                slot.capture_to_decode_ms_sum = 0.0;
-                slot.present_dts_ms.clear();
-                slot.last_stat_tick = Instant::now();
-                if slot.state.toast_text.is_some()
-                    || matches!(slot.state.page, ScreenPage::Settings(_))
-                    || slot.state.mirror_settings_sub.is_some()
-                {
-                    slot.needs_redraw = true;
-                }
+            if elapsed < Duration::from_secs(1) {
+                continue;
+            }
+            slot.last_stat_tick = Instant::now();
+            let stats = self.presenter.take_stats(slot.view);
+            let input = slot.stream_id.map(|id| self.hub.take_counters(id)).unwrap_or_default();
+            if slot.state.mirroring {
+                let line = metrics_line(slot, &stats, &input, elapsed, engine, &self.audio_ctrl);
+                self.metrics.line(&line);
+            }
+            if slot.state.toast_text.is_some()
+                || matches!(slot.state.page, ScreenPage::Settings(_))
+                || slot.state.mirror_settings_sub.is_some()
+            {
+                slot.needs_redraw = true;
             }
         }
     }
@@ -2018,11 +1852,7 @@ impl ProMirrorApp {
         let aid = self.slots[idx].airplay_id;
         let was_usb = self.slots[idx].state.via_usb;
         if let Some(id) = self.slots[idx].stream_id {
-            self.stream_via_usb.remove(&id);
-            self.stream_rotations.remove(&id);
-            if let Some(pool) = &self.decode_pool {
-                pool.close_stream(id);
-            }
+            self.close_stream(id);
         }
         if notify_bridge {
             if was_usb {
@@ -2031,12 +1861,10 @@ impl ProMirrorApp {
                 } else if let Some(b) = self.bridge.as_ref() {
                     b.restart_usb();
                 }
-            } else if let Some(b) = self.bridge.as_ref() {
-                if let Some(id) = aid {
-                    b.disconnect_id(id);
-                } else {
-                    b.disconnect();
-                }
+            } else if let (Some(native), Some(id)) = (self.native_airplay.as_ref(), aid) {
+                native.disconnect(id);
+            } else if let (Some(b), Some(id)) = (self.bridge.as_ref(), aid) {
+                b.disconnect_id(id);
             }
         }
 
@@ -2117,11 +1945,8 @@ impl ProMirrorApp {
             let y = (wa.top as f64) + ((wa_h - px_h) * 0.5).max(0.0);
             slot.window
                 .set_outer_position(PhysicalPosition::new(cur_x.round() as i32, y.round() as i32));
-            if let Some(d3d) = self.d3d.as_ref() {
-                slot.sync_output_bounds(d3d);
-            }
-            slot.needs_redraw = true;
-            slot.window.request_redraw();
+            slot.sync_output_bounds();
+            slot.redraw();
             cur_x += lw * sc + gap_px;
         }
     }
@@ -2144,7 +1969,10 @@ impl ProMirrorApp {
                 return;
             }
             slot.state.uptime_ms = now_ms;
-            slot.swapchain.resize(d3d, sz.width, sz.height);
+            let Some(swapchain) = slot.swapchain.as_mut() else {
+                return;
+            };
+            swapchain.resize(d3d, sz.width, sz.height);
             let ppp = slot.window.scale_factor() as f32;
 
             let raw_input = RawInput {
@@ -2166,8 +1994,8 @@ impl ProMirrorApp {
             let _ = slot.egui_renderer.update_textures(&full_output.textures_delta);
             let primitives = slot.egui_ctx.tessellate(full_output.shapes, ppp);
 
-            if let Some(rtv) = slot.swapchain.rtv.as_ref() {
-                let clear = if slot.swapchain.is_transparent()
+            if let Some(rtv) = swapchain.rtv.as_ref() {
+                let clear = if swapchain.is_transparent()
                     && (!slot.state.fullscreen || slot.state.using_output_window)
                 {
                     [0.0, 0.0, 0.0, 0.0]
@@ -2178,27 +2006,23 @@ impl ProMirrorApp {
                 };
                 let _ = slot.egui_renderer.paint(
                     rtv,
-                    slot.swapchain.w,
-                    slot.swapchain.h,
+                    swapchain.w,
+                    swapchain.h,
                     ppp,
                     &primitives,
                     clear,
                 );
-                let result = unsafe {
-                    let hr = slot.swapchain.sc.Present(0, DXGI_PRESENT(0));
-                    if d3d.is_discrete {
-                        d3d.context.Flush();
-                    }
-                    hr
-                };
-                if !slot.state.using_output_window && result == windows::Win32::Foundation::S_OK {
-                    slot.record_video_present();
+                let result = swapchain.present();
+                if d3d.is_discrete {
+                    unsafe { d3d.context.Flush() };
+                }
+                if result.is_err() && d3d.is_lost() {
+                    self.graphics_due.get_or_insert_with(Instant::now);
                 }
             }
             // Keep Output window perfectly aligned with any Preview UI toggle (toolbar/simple/fullscreen)
-            if slot.output.is_some() {
-                slot.sync_output_bounds(d3d);
-            }
+            slot.sync_output_bounds();
+            slot.sync_view();
             actions
         };
 
@@ -2239,9 +2063,7 @@ impl ProMirrorApp {
                 slot.state.fullscreen
             };
             if entering_fs {
-                if let Some(d3d) = self.d3d.as_ref() {
-                    self.slots[idx].sync_output_bounds(d3d);
-                }
+                self.slots[idx].sync_output_bounds();
             } else {
                 self.auto_layout_windows();
             }
@@ -2249,7 +2071,7 @@ impl ProMirrorApp {
         if actions.rotate_cw {
             let slot = &mut self.slots[idx];
             slot.state.user_rotation = (slot.state.user_rotation + 1).rem_euclid(4);
-            slot.last_video_dirty = true;
+            slot.sync_view();
             slot.needs_redraw = true;
             self.auto_layout_windows();
         }
@@ -2263,8 +2085,17 @@ impl ProMirrorApp {
                 .spawn();
         }
         if actions.config_changed {
+            let display_changed = self.shared_config.low_latency_display
+                != self.slots[idx].state.config.low_latency_display;
             self.shared_config = self.slots[idx].state.config.clone();
             self.sync_shared_config_to_slots();
+            if let Some(d3d) = self.d3d.as_ref().filter(|_| display_changed) {
+                // A window cannot change the way it is drawn, so it is replaced.
+                for slot in self.slots.iter_mut().filter(|slot| slot.output.is_some()) {
+                    slot.destroy_output_window();
+                    slot.ensure_output_window(event_loop, d3d);
+                }
+            }
         }
         if let Some(vcam_on) = actions.vcam_toggled {
             self.shared_config.vcam_enabled = vcam_on;
@@ -2297,21 +2128,7 @@ impl ProMirrorApp {
                 b.set_quality(q);
             } else if self.native_airplay.is_some() {
                 // Restart Pure-Rust AirPlay with the new DisplayProfile
-                self.native_airplay = None;
-                if self.shared_config.airplay_enabled {
-                    if let Some(pool) = self.decode_pool.as_ref() {
-                        let prefer_pure_mdns =
-                            std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
-                        self.native_airplay = Some(NativeAirPlayHost::start(
-                            self.shared_config.airplay_name.clone(),
-                            q,
-                            prefer_pure_mdns,
-                            pool.direct_spawner(),
-                            self.audio_ctrl.clone(),
-                            self.proxy.clone(),
-                        ));
-                    }
-                }
+                self.restart_native_airplay(q);
             }
             if let Some(slot) = self.slots.first_mut() {
                 let msg = if slot.state.mirroring && !slot.state.via_usb {
@@ -2323,51 +2140,22 @@ impl ProMirrorApp {
             }
         }
         if actions.airplay_restart_requested {
-            if self.native_airplay.is_some()
-                || std::env::var("PROMIRROR_NATIVE_AIRPLAY").as_deref() == Ok("1")
-            {
-                self.native_airplay = None;
-                if self.shared_config.airplay_enabled {
-                    if let Some(pool) = self.decode_pool.as_ref() {
-                        let prefer_pure_mdns =
-                            std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
-                        self.native_airplay = Some(NativeAirPlayHost::start(
-                            self.shared_config.airplay_name.clone(),
-                            self.shared_config.airplay_resolution,
-                            prefer_pure_mdns,
-                            pool.direct_spawner(),
-                            self.audio_ctrl.clone(),
-                            self.proxy.clone(),
-                        ));
+            if self.native_airplay.is_some() || native_airplay_requested() {
+                self.restart_native_airplay(self.shared_config.airplay_resolution);
+                if self.native_airplay.is_none() {
+                    if let Some(primary) = self.slots.first_mut() {
+                        primary.state.airplay_ok = false;
                     }
-                } else if let Some(primary) = self.slots.first_mut() {
-                    primary.state.airplay_ok = false;
                 }
             } else if self.native_usb.is_some() {
                 // Pure-Rust USB owns wired connections, so the 32-bit bridge ONLY hosts AirPlay.
                 // Respawning the bridge process guarantees libairplay.dll's Bonjour sockets are
                 // 100% closed and flushed (libairplay's in-process StopAirplay leaks old mDNS
                 // handles and causes duplicate ProMirror entries on iPhone).
-                self.bridge = None;
+                self.stop_bridge();
+                self.bridge_backoff.reset();
                 if self.shared_config.airplay_enabled {
-                    std::thread::sleep(Duration::from_millis(150));
-                    match BridgeClient::spawn(
-                        &self.session,
-                        &self.shared_config.airplay_name,
-                        self.shared_config.airplay_resolution,
-                        true,
-                        false,
-                        self.proxy.clone(),
-                    ) {
-                        Ok(b) => {
-                            self.bridge = Some(b);
-                        }
-                        Err(e) => {
-                            if let Some(primary) = self.slots.first_mut() {
-                                primary.state.set_toast(format!("Lỗi khởi động lại AirPlay: {e}"));
-                            }
-                        }
-                    }
+                    self.bridge_due = Some(Instant::now());
                 } else if let Some(primary) = self.slots.first_mut() {
                     primary.state.airplay_ok = false;
                 }
@@ -2452,60 +2240,134 @@ impl ProMirrorApp {
     }
 
     fn take_gpu_screenshot(&mut self, idx: usize) {
-        let Some(d3d) = self.d3d.as_ref() else {
-            return;
-        };
-        let Some(slot) = self.slots.get_mut(idx) else {
+        let Some(slot) = self.slots.get(idx) else {
             return;
         };
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let ext = if slot.state.config.screenshot_png { "png" } else { "jpg" };
+        let png = slot.state.config.screenshot_png;
+        let ext = if png { "png" } else { "jpg" };
         let path: PathBuf = slot
             .state
             .config
             .output_dir
             .join(format!("ProMirror_{ts}.{ext}"));
+        self.presenter.screenshot(slot.view, path, png);
+    }
 
-        // Render on-demand to a temporary native-resolution VideoSurfaceTarget when using dedicated Output window!
-        let mut temp_target: Option<VideoSurfaceTarget> = None;
-        if slot.video_target.is_none() {
-            if let Some(prepared) = slot.last_prepared.as_ref() {
-                let cur_rot = slot.state.total_rotation();
-                let (ew, eh) = if cur_rot % 2 == 1 {
-                    (prepared.visible_height, prepared.visible_width)
-                } else {
-                    (prepared.visible_width, prepared.visible_height)
-                };
-                if let Ok(tgt) = VideoSurfaceTarget::new(&d3d.device, ew, eh) {
-                    let _ = slot.processor.render_prepared_to_rtv(
-                        prepared,
-                        &tgt.rtv,
-                        tgt.width,
-                        tgt.height,
-                        cur_rot,
-                        slot.full_range,
-                    );
-                    temp_target = Some(tgt);
-                }
+    /// Takes in what the other threads and processes report, and does the regular upkeep.
+    fn poll_events(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_bridge_events();
+        self.place_streams(event_loop);
+        self.poll_video_events(event_loop);
+        for slot in &mut self.slots {
+            slot.sync_view();
+        }
+        if self.last_housekeeping.elapsed() >= HOUSEKEEPING {
+            self.last_housekeeping = Instant::now();
+            self.housekeeping(event_loop);
+        }
+    }
+
+    fn housekeeping(&mut self, event_loop: &ActiveEventLoop) {
+        self.supervise_bridge();
+        // A new session would be wasted while there is no GPU to decode its keyframe.
+        if self.graphics_due.is_none() {
+            self.recover_frozen_video();
+        }
+        self.update_telemetry_and_timers();
+        if self.last_gpu_check.elapsed() >= Duration::from_secs(1) {
+            self.last_gpu_check = Instant::now();
+            if self.d3d.as_ref().is_some_and(|d3d| d3d.is_lost()) {
+                self.graphics_due.get_or_insert_with(Instant::now);
             }
         }
-        let Some(tgt) = slot.video_target.as_ref().or(temp_target.as_ref()) else {
-            return;
-        };
-        match tgt.save_screenshot(&d3d.device, &d3d.context, &path, slot.state.config.screenshot_png)
-        {
-            Ok(()) => slot.state.set_toast(format!(
-                "Đã lưu ảnh: {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            )),
-            Err(e) => slot.state.set_toast(format!("Lỗi chụp ảnh: {e}")),
+        self.look_for_gpu();
+        if self.graphics_due.is_some_and(|due| Instant::now() >= due) {
+            self.rebuild_graphics(event_loop);
         }
-        slot.needs_redraw = true;
-        slot.window.request_redraw();
     }
+
+    /// After having settled for software rendering, goes back to the GPU once it works again.
+    fn look_for_gpu(&mut self) {
+        let on_gpu = self.d3d.as_ref().is_none_or(|d3d| d3d.is_hardware);
+        if on_gpu || !self.has_gpu || self.graphics_due.is_some() {
+            return;
+        }
+        if let Some(probe) = self.gpu_probe.take_if(|probe| probe.is_finished()) {
+            if probe.join().unwrap_or(false) {
+                tracing::info!("the GPU is back");
+                self.graphics_due = Some(Instant::now());
+            }
+        } else if self.gpu_probe.is_none() && self.last_gpu_probe.elapsed() >= GPU_PROBE_INTERVAL {
+            self.last_gpu_probe = Instant::now();
+            self.gpu_probe = std::thread::Builder::new()
+                .name("pm-gpu-probe".into())
+                .spawn(|| D3d11Context::new().is_ok_and(|d3d| d3d.is_hardware))
+                .ok();
+        }
+    }
+}
+
+fn native_airplay_requested() -> bool {
+    std::env::var("PROMIRROR_NATIVE_AIRPLAY").as_deref() == Ok("1")
+}
+
+/// One line of `live_metrics.log`. Delays are in ms. `c2d` runs from arrival to decoded, `e2e`
+/// from arrival to presented, and `net_max` is the longest a frame was held up before arriving.
+fn metrics_line(
+    slot: &mut MirrorWindowSlot,
+    stats: &ViewStats,
+    input: &StreamCounters,
+    elapsed: Duration,
+    engine: &str,
+    audio: &AudioControl,
+) -> String {
+    let seconds = elapsed.as_secs_f64();
+    let presented = stats.presented.max(1) as f64;
+    let e2e = stats.arrival_to_present_ms / presented;
+    let c2d = stats.arrival_to_decoded_ms / presented;
+    let mut intervals = stats.intervals_ms.clone();
+    intervals.sort_by(f32::total_cmp);
+    let at = |share: f64| {
+        let last = intervals.len().saturating_sub(1);
+        intervals.get((intervals.len() as f64 * share) as usize).or(intervals.get(last)).copied()
+    };
+    let (dt_min, dt_p99, dt_max) =
+        (at(0.0).unwrap_or(0.0), at(0.99).unwrap_or(0.0), at(1.0).unwrap_or(0.0));
+
+    let sound = &audio.telemetry;
+    let packets = sound.packets_received.load(Ordering::Relaxed);
+    let new_packets = packets.saturating_sub(std::mem::replace(&mut slot.last_audio_pkts, packets));
+    let state = &slot.state;
+    format!(
+        "ts={} dev=\"{}\" via={} res={}x{} rot={} hw={} rx_fps={:.1} out_fps={:.1} low1p={:.1} dt_min={dt_min:.2} dt_p99={dt_p99:.2} dt_max={dt_max:.2} dec_ms={:.2} gpu_ms={:.2} c2d_ms={c2d:.2} d2s_ms={:.2} e2e_avg={e2e:.2} e2e_max={:.2} net_max={:.1} drop={} hidden={} late25={} aud_hz={} aud_pkts={new_packets} aud_buf={:.1}ms aud_lat={:.1}ms und={} ovr={}",
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        state.device_name,
+        if state.via_usb { "usb" } else { "airplay" },
+        state.video_w,
+        state.video_h,
+        state.total_rotation(),
+        if state.hw_decode { engine } else { "SW" },
+        input.decoded as f64 / seconds,
+        stats.presented as f64 / seconds,
+        if dt_p99 > 0.1 { 1000.0 / dt_p99 } else { 0.0 },
+        input.decode_ms / input.decoded.max(1) as f64,
+        stats.draw_ms / presented,
+        e2e - c2d,
+        stats.max_arrival_to_present_ms,
+        input.max_delay_ms,
+        input.skipped,
+        stats.unshown,
+        stats.late,
+        sound.in_sample_rate.load(Ordering::Relaxed),
+        f64::from(sound.buffer_ms_x10.load(Ordering::Relaxed)) / 10.0,
+        f64::from(sound.latency_ms_x10.load(Ordering::Relaxed)) / 10.0,
+        sound.underruns.load(Ordering::Relaxed),
+        sound.overruns.load(Ordering::Relaxed),
+    )
 }
 
 impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
@@ -2516,28 +2378,19 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: AppWakeEvent) {
-        // Woken INSTANTLY (< 0.2ms) by parallel decode workers whenever ANY phone finishes a frame!
-        self.poll_bridge_events();
-        self.drain_decoded_frames(event_loop);
+        self.poll_events(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Low-overhead 33ms housekeeping tick (zero 250Hz spin!); video frames wake instantly via user_event!
-        if self.last_housekeeping.elapsed() >= Duration::from_millis(25) {
-            self.last_housekeeping = Instant::now();
-            self.poll_bridge_events();
-            self.update_telemetry_and_timers();
+        if self.last_housekeeping.elapsed() >= HOUSEKEEPING {
+            self.poll_events(event_loop);
         }
-        self.drain_decoded_frames(event_loop);
         for slot in &self.slots {
             if slot.needs_redraw {
                 slot.window.request_redraw();
             }
         }
-        let housekeeping = self.last_housekeeping + Duration::from_millis(25);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            self.video_deadline.map_or(housekeeping, |video| video.min(housekeeping)),
-        ));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_housekeeping + HOUSEKEEPING));
     }
 
     fn window_event(
@@ -2551,11 +2404,7 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
             let outer_id = self.slots[idx].id();
             match event {
                 WindowEvent::Focused(true) => {
-                    if let Some(sid) = self.slots[idx].stream_id {
-                        if let Some(b) = self.bridge.as_ref() {
-                            b.set_audio_focus(sid);
-                        }
-                    }
+                    self.focus_audio(idx);
                     if let Some(out) = self.slots[idx].output.as_ref() {
                         ensure_outer_above_output(
                             window_hwnd(&self.slots[idx].window),
@@ -2647,21 +2496,10 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
                         }
                     }
                 }
-                WindowEvent::Resized(new_sz) => {
-                    if let Some(d3d) = self.d3d.as_ref() {
-                        if let Some(out) = self.slots[idx].output.as_mut() {
-                            if new_sz.width >= 64 && new_sz.height >= 64 {
-                                out.swapchain.resize(d3d, new_sz.width, new_sz.height);
-                            }
-                        }
-                        self.slots[idx].present_to_output(d3d);
-                    }
+                WindowEvent::Resized(size) if size.width >= 64 && size.height >= 64 => {
+                    self.presenter.resize(self.slots[idx].view, size.width, size.height);
                 }
-                WindowEvent::RedrawRequested => {
-                    if let Some(d3d) = self.d3d.as_ref() {
-                        self.slots[idx].present_to_output(d3d);
-                    }
-                }
+                WindowEvent::RedrawRequested => self.presenter.redraw(self.slots[idx].view),
                 _ => {}
             }
             return;
@@ -2673,13 +2511,7 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
         let ppp = self.slots[idx].window.scale_factor() as f32;
 
         match event {
-            WindowEvent::Focused(true) => {
-                if let Some(sid) = self.slots[idx].stream_id {
-                    if let Some(b) = self.bridge.as_ref() {
-                        b.set_audio_focus(sid);
-                    }
-                }
-            }
+            WindowEvent::Focused(true) => self.focus_audio(idx),
             WindowEvent::CloseRequested => {
                 if self.slots[idx].state.mirroring && self.slots.len() > 1 {
                     self.disconnect_slot_index(idx, true);
@@ -2689,18 +2521,14 @@ impl ApplicationHandler<AppWakeEvent> for ProMirrorApp {
                     event_loop.exit();
                 }
             }
-            WindowEvent::Moved(_) => {
-                if let Some(d3d) = self.d3d.as_ref() {
-                    self.slots[idx].sync_output_bounds(d3d);
-                }
-            }
+            WindowEvent::Moved(_) => self.slots[idx].sync_output_bounds(),
             WindowEvent::Resized(new_sz) => {
-                if let Some(d3d) = self.d3d.as_ref() {
-                    self.slots[idx].swapchain.resize(d3d, new_sz.width, new_sz.height);
-                    self.slots[idx].sync_output_bounds(d3d);
-                    self.slots[idx].needs_redraw = true;
-                    self.slots[idx].window.request_redraw();
+                let slot = &mut self.slots[idx];
+                if let (Some(d3d), Some(swapchain)) = (self.d3d.as_ref(), slot.swapchain.as_mut()) {
+                    swapchain.resize(d3d, new_sz.width, new_sz.height);
                 }
+                slot.sync_output_bounds();
+                slot.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let slot = &mut self.slots[idx];
@@ -2991,12 +2819,7 @@ fn map_winit_key(pk: PhysicalKey) -> Option<Key> {
 
 fn main() {
     preserve_timer_and_boost_process();
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    diagnostics::init_logging();
 
     let event_loop = EventLoop::<AppWakeEvent>::with_user_event()
         .build()
@@ -3009,41 +2832,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::w;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
-    };
-
-    #[test]
-    fn blocked_resize_keeps_the_old_render_target_usable() {
-        struct TestWindow(HWND);
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                let _ = unsafe { DestroyWindow(self.0) };
-            }
-        }
-
-        let ctx = D3d11Context::new().unwrap();
-        let window = TestWindow(unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0), w!("STATIC"), w!("ProMirror resize check"), WS_POPUP,
-                0, 0, 320, 240, None, None, None, None,
-            ).unwrap()
-        });
-        let mut swapchain = SwapChainWrap::create_hwnd_fallback(&ctx, window.0, 320, 240).unwrap();
-        // DXGI rejects ResizeBuffers while an external reference to a back buffer exists.
-        let held_buffer = unsafe { swapchain.sc.GetBuffer::<ID3D11Texture2D>(0).unwrap() };
-        swapchain.resize(&ctx, 640, 360);
-        assert_eq!((swapchain.w, swapchain.h), (320, 240));
-        assert!(swapchain.rtv.is_some());
-        swapchain.resize(&ctx, 320, 240);
-        assert!(swapchain.rtv.is_some());
-
-        drop(held_buffer);
-        swapchain.resize(&ctx, 640, 360);
-        assert_eq!((swapchain.w, swapchain.h), (640, 360));
-        assert!(swapchain.rtv.is_some());
-    }
 
     #[test]
     fn classifies_all_iphone_and_ipad_screen_ratios_accurately() {

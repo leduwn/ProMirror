@@ -456,6 +456,38 @@ fn bind_mdns_socket(local_v4: Ipv4Addr) -> std::io::Result<UdpSocket> {
     }
 }
 
+/// How often to look for a new LAN address.
+const NETWORK_CHECK: Duration = Duration::from_secs(2);
+
+/// The multicast socket and announcement for one LAN address.
+struct MdnsLink {
+    sock: UdpSocket,
+    ip: Ipv4Addr,
+    announcement: Vec<u8>,
+    last_announce: Option<Instant>,
+    /// Quick RFC 6762 announcements left, so that iOS Control Center spots us at once.
+    burst_left: u8,
+}
+
+impl MdnsLink {
+    fn new(sock: UdpSocket, ip: Ipv4Addr, announcement: Vec<u8>) -> Self {
+        Self { sock, ip, announcement, last_announce: None, burst_left: 3 }
+    }
+
+    fn send(&self, packet: &[u8]) {
+        let _ = self.sock.send_to(packet, SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
+    }
+
+    fn announce_if_due(&mut self) {
+        let wait = Duration::from_millis(if self.burst_left > 0 { 750 } else { 30_000 });
+        if self.last_announce.is_none_or(|at| at.elapsed() >= wait) {
+            self.send(&self.announcement);
+            self.last_announce = Some(Instant::now());
+            self.burst_left = self.burst_left.saturating_sub(1);
+        }
+    }
+}
+
 /// Pure-Rust multicast mDNS advertiser/responder (`224.0.0.251:5353`) requiring zero Bonjour DLLs.
 pub struct PureRustMdnsAdvertiser {
     stop: Arc<AtomicBool>,
@@ -468,41 +500,56 @@ impl PureRustMdnsAdvertiser {
         airplay_port: u16,
         raop_port: u16,
     ) -> Result<Self, DiscoveryError> {
-        let ipv4 = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-        let sock = bind_mdns_socket(ipv4).map_err(|_| DiscoveryError::RegisterFailed {
-            service_type: "_airplay._tcp",
-            code: -1,
-        })?;
         let host_label = format!("promirror-{}", cfg.sanitized_mac_hex().to_ascii_lowercase());
-        let announce =
-            build_mdns_announcement_packet(cfg, &host_label, ipv4, airplay_port, raop_port, 120);
-        let goodbye =
-            build_mdns_announcement_packet(cfg, &host_label, ipv4, airplay_port, raop_port, 0);
+        let packet = {
+            let (cfg, host_label) = (cfg.clone(), host_label.clone());
+            move |ip, ttl| {
+                build_mdns_announcement_packet(&cfg, &host_label, ip, airplay_port, raop_port, ttl)
+            }
+        };
+        let mut link = match detect_lan_ipv4() {
+            Some(ip) => {
+                let sock = bind_mdns_socket(ip).map_err(|_| DiscoveryError::RegisterFailed {
+                    service_type: "_airplay._tcp",
+                    code: -1,
+                })?;
+                Some(MdnsLink::new(sock, ip, packet(ip, 120)))
+            }
+            // Not on a network yet; the worker waits for one.
+            None => None,
+        };
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-        let mcast_dst = SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT);
 
         let worker = thread::Builder::new()
             .name("promirror-mdns".into())
             .spawn(move || {
-                // Burst 3 initial RFC 6762 announcements so iOS Control Center spots us instantly.
-                let _ = sock.send_to(&announce, mcast_dst);
-                let mut last_announce = Instant::now();
-                let mut burst_left: u8 = 2;
                 let mut rx = [0u8; 2048];
+                let mut last_check = Instant::now();
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    if burst_left > 0 && last_announce.elapsed() >= Duration::from_millis(750) {
-                        let _ = sock.send_to(&announce, mcast_dst);
-                        last_announce = Instant::now();
-                        burst_left -= 1;
-                    } else if last_announce.elapsed() >= Duration::from_secs(30) {
-                        let _ = sock.send_to(&announce, mcast_dst);
-                        last_announce = Instant::now();
+                    if last_check.elapsed() >= NETWORK_CHECK {
+                        last_check = Instant::now();
+                        let ip = detect_lan_ipv4();
+                        if ip != link.as_ref().map(|l| l.ip) {
+                            tracing::info!(?ip, "network changed; announcing AirPlay again");
+                            if let Some(old) = link.take() {
+                                old.send(&packet(old.ip, 0));
+                            }
+                            link = ip.and_then(|ip| {
+                                let sock = bind_mdns_socket(ip).ok()?;
+                                Some(MdnsLink::new(sock, ip, packet(ip, 120)))
+                            });
+                        }
                     }
+                    let Some(link) = link.as_mut() else {
+                        thread::sleep(Duration::from_millis(120));
+                        continue;
+                    };
+                    link.announce_if_due();
 
-                    if let Ok((n, _src)) = sock.recv_from(&mut rx) {
+                    if let Ok((n, _src)) = link.sock.recv_from(&mut rx) {
                         if n >= 12 {
                             // Standard DNS query has QR bit (0x8000) == 0 and QDCOUNT > 0
                             let flags = u16::from_be_bytes([rx[2], rx[3]]);
@@ -514,7 +561,7 @@ impl PureRustMdnsAdvertiser {
                                     || contains_ascii_ci(payload, b"_dns-sd")
                                     || contains_ascii_ci(payload, host_label.as_bytes())
                                 {
-                                    let _ = sock.send_to(&announce, mcast_dst);
+                                    link.send(&link.announcement);
                                 }
                             }
                         }
@@ -522,7 +569,9 @@ impl PureRustMdnsAdvertiser {
                 }
 
                 // Send RFC 6762 TTL=0 goodbye packet so iPhone immediately removes stale entry.
-                let _ = sock.send_to(&goodbye, mcast_dst);
+                if let Some(link) = &link {
+                    link.send(&packet(link.ip, 0));
+                }
             })
             .ok();
 

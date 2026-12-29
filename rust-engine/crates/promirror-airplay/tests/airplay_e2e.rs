@@ -285,6 +285,10 @@ fn full_encrypted_mirror_video_and_rtp_audio_streaming_e2e() {
     setup1.insert("ekey".into(), Value::Data(vec![0x77; 72]));
     setup1.insert("eiv".into(), Value::Data(test_eiv.to_vec()));
     setup1.insert("timingProtocol".into(), Value::String("NTP".into()));
+    let phone_clock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    phone_clock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let clock_port = u64::from(phone_clock.local_addr().unwrap().port());
+    setup1.insert("timingPort".into(), Value::Integer(clock_port.into()));
     let mut setup1_body = Vec::new();
     Value::Dictionary(setup1)
         .to_writer_binary(&mut setup1_body)
@@ -304,6 +308,12 @@ fn full_encrypted_mirror_video_and_rtp_audio_streaming_e2e() {
     let event_port = p1d.get("eventPort").unwrap().as_unsigned_integer().unwrap() as u16;
     let timing_port = p1d.get("timingPort").unwrap().as_unsigned_integer().unwrap() as u16;
     assert!(event_port > 0 && timing_port > 0);
+
+    // The receiver asks the phone for the time.
+    let mut asked = [0u8; 64];
+    let (n, from) = phone_clock.recv_from(&mut asked).unwrap();
+    assert_eq!((n, from.port()), (32, timing_port));
+    assert_eq!(asked[..2], [0x80, 0xD2]);
 
     // Verify live TCP eventPort accepts connection AND UDP NTP timingPort responds 0xD2 -> 0xD3!
     let _ev_sock = TcpStream::connect(("127.0.0.1", event_port)).unwrap();
@@ -605,4 +615,50 @@ fn info_advertises_2k_60fps_displays_and_mdns_packet_encodes_all_9_records() {
     assert_eq!(u16::from_be_bytes([mdns[6], mdns[7]]), 9); // 9 answer RRs
     assert!(mdns.windows(8).any(|w| w == b"_airplay"));
     assert!(mdns.windows(5).any(|w| w == b"_raop"));
+}
+
+#[test]
+fn hanging_up_ends_only_that_session_and_stop_never_waits_for_a_reader() {
+    let mut cfg = AirPlayServerConfig::new("ProMirror[HANGUP]", "AA:BB:CC:DD:EE:04");
+    cfg.bind_ip = "127.0.0.1".into();
+    cfg.control_port = 0;
+    cfg.enable_bonjour = false;
+    let (mut server, events) = AirPlayServer::start(cfg).unwrap();
+
+    let mut phones = Vec::new();
+    for _ in 0..2 {
+        let mut cli = TcpStream::connect(server.local_addr()).unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(send_rtsp(&mut cli, "OPTIONS", "*", 0, None, &[]).0, 200);
+        phones.push(cli);
+    }
+    server.disconnect(1);
+    let ended = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(2)).ok())
+        .find_map(|e| match e {
+            AirPlayEvent::ClientDisconnected { session_id, by_phone, .. } => {
+                Some((session_id, by_phone))
+            }
+            _ => None,
+        });
+    assert_eq!(ended, Some((1, false)));
+    assert_eq!(send_rtsp(&mut phones[1], "OPTIONS", "*", 1, None, &[]).0, 200);
+
+    // Far more events than may wait, with nobody reading them.
+    let volume = b"volume: -6.5\r\n";
+    let request = format!(
+        "SET_PARAMETER * RTSP/1.0\r\nCSeq: 2\r\nContent-Length: {}\r\n\r\n",
+        volume.len()
+    );
+    for _ in 0..600 {
+        phones[1].write_all(request.as_bytes()).unwrap();
+        phones[1].write_all(volume).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        server.stop();
+        let _ = done.send(());
+    });
+    stopped.recv_timeout(Duration::from_secs(5)).expect("stop() must return");
+    assert!(events.try_iter().count() <= 256);
 }

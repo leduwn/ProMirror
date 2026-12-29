@@ -1,7 +1,9 @@
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use promirror_core::audio_route::AudioRouter;
 use promirror_ipc::protocol::*;
 use promirror_ipc::ring::{qpc_now, ShmRingProducer};
 use promirror_ipc::sps::{
@@ -40,29 +42,49 @@ static IPC: OnceLock<BridgeIpc> = OnceLock::new();
 static LOGGED_FIRST_PACKET: AtomicBool = AtomicBool::new(false);
 static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(1);
 static NEXT_AUDIO_ID: AtomicU32 = AtomicU32::new(1);
-static ACTIVE_AUDIO_ID: AtomicU32 = AtomicU32::new(0);
+static AUDIO_ROUTER: Mutex<AudioRouter<Ipv4Addr>> = Mutex::new(AudioRouter::new());
+/// The router's decision, readable from the audio threads without a lock.
+static AUDIBLE_ID: AtomicU32 = AtomicU32::new(0);
 
-pub fn set_audio_focus(id: u32) {
-    ACTIVE_AUDIO_ID.store(id, Ordering::Relaxed);
+/// Starts stream and audio ids after `base`. Each restart of the bridge gets its own range so
+/// that the app never confuses a new stream with one that already ended.
+pub fn set_id_base(base: u32) {
+    NEXT_STREAM_ID.store(base + 1, Ordering::Relaxed);
+    NEXT_AUDIO_ID.store(base + 1, Ordering::Relaxed);
+}
+
+fn route_audio(change: impl FnOnce(&mut AudioRouter<Ipv4Addr>)) {
+    if let Ok(mut router) = AUDIO_ROUTER.lock() {
+        change(&mut router);
+        AUDIBLE_ID.store(router.audible(), Ordering::Relaxed);
+    }
+}
+
+/// Makes the phone at `owner` the one that is heard.
+pub fn set_audio_focus(owner: Ipv4Addr) {
+    route_audio(|r| r.set_focus(Some(owner)));
 }
 
 pub(crate) fn alloc_stream_id() -> u32 {
     NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(crate) fn alloc_audio_id() -> u32 {
+pub(crate) fn alloc_audio_id(
+    phones: &[Ipv4Addr],
+    last_contact: Option<Ipv4Addr>,
+    just_connected: bool,
+) -> u32 {
     let id = NEXT_AUDIO_ID.fetch_add(1, Ordering::Relaxed);
-    let _ = ACTIVE_AUDIO_ID.compare_exchange(0, id, Ordering::AcqRel, Ordering::Relaxed);
+    route_audio(|r| r.open(id, phones, last_contact, just_connected));
     id
 }
 
 pub(crate) fn release_audio_id(audio_id: u32) {
-    let _ = ACTIVE_AUDIO_ID.compare_exchange(audio_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+    route_audio(|r| r.close(audio_id));
 }
 
-pub(crate) fn audio_focus_allows(audio_id: u32) -> bool {
-    let active = ACTIVE_AUDIO_ID.load(Ordering::Relaxed);
-    active == 0 || active == audio_id
+pub(crate) fn is_audible(audio_id: u32) -> bool {
+    AUDIBLE_ID.load(Ordering::Relaxed) == audio_id
 }
 
 pub(crate) unsafe fn boost_media_thread_pub(high: bool) {
@@ -143,6 +165,21 @@ pub(crate) fn push_audio_pcm(audio_id: u32, sample_rate: u32, channels: u32, pcm
         };
         if let Ok(a) = ipc.audio.lock() {
             let _ = a.try_push(hdr, pcm);
+        }
+    }
+}
+
+/// Tells the player to drop sound the phone has cancelled (pause or seek).
+pub(crate) fn push_audio_flush(audio_id: u32) {
+    if let Some(ipc) = IPC.get() {
+        let hdr = PacketHeader {
+            kind: KIND_STREAM_RESET,
+            _reserved: audio_id,
+            capture_qpc: qpc_now(),
+            ..Default::default()
+        };
+        if let Ok(a) = ipc.audio.lock() {
+            let _ = a.try_push(hdr, &[]);
         }
     }
 }
@@ -739,8 +776,7 @@ unsafe extern "C" fn shim_h264_get_frame2(
 }
 
 unsafe extern "C" fn shim_sound_create(sample_rate: i32, channels: i32) -> *mut c_void {
-    let audio_id = NEXT_AUDIO_ID.fetch_add(1, Ordering::Relaxed);
-    let _ = ACTIVE_AUDIO_ID.compare_exchange(0, audio_id, Ordering::AcqRel, Ordering::Relaxed);
+    let audio_id = alloc_audio_id(&[], None, false);
     tracing::info!(audio_id, sample_rate, channels, "shim WXSoundPlayerCreate");
     let aud = Box::new(ShimAudio {
         audio_id,
@@ -760,8 +796,7 @@ unsafe extern "C" fn shim_sound_write(h_player: *mut c_void, data: *const u8, le
         aud.thread_boosted = true;
         boost_media_thread(false);
     }
-    let active = ACTIVE_AUDIO_ID.load(Ordering::Relaxed);
-    if active != 0 && active != aud.audio_id {
+    if !is_audible(aud.audio_id) {
         return;
     }
     let slice = std::slice::from_raw_parts(data, len as usize);
@@ -785,7 +820,7 @@ unsafe extern "C" fn shim_sound_write(h_player: *mut c_void, data: *const u8, le
 unsafe extern "C" fn shim_sound_destroy(h_player: *mut c_void) {
     if !h_player.is_null() {
         let aud = Box::from_raw(h_player as *mut ShimAudio);
-        let _ = ACTIVE_AUDIO_ID.compare_exchange(aud.audio_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+        release_audio_id(aud.audio_id);
         tracing::info!(audio_id = aud.audio_id, "shim WXSoundPlayerDestroy");
     }
 }

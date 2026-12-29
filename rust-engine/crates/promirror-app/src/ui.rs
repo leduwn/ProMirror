@@ -136,11 +136,6 @@ pub struct AppState {
     pub adapter_name: String,
     pub hw_decode: bool,
     pub vcam_active: bool,
-    pub fps_rx: f32,
-    pub fps_out: f32,
-    pub dec_ms: f32,
-    pub gpu_ms: f32,
-    pub e2e_ms: f32,
 
     // Toast notification
     pub toast_text: Option<(String, Instant)>,
@@ -200,11 +195,6 @@ impl AppState {
             adapter_name,
             hw_decode,
             vcam_active: false,
-            fps_rx: 0.0,
-            fps_out: 0.0,
-            dec_ms: 0.0,
-            gpu_ms: 0.0,
-            e2e_ms: 0.0,
             toast_text: None,
             transparent_window,
             using_output_window: false,
@@ -2249,6 +2239,13 @@ fn render_settings_body(
                                 ) {
                                     actions.config_changed = true;
                                     actions.resize_for_mirror = true;
+                                }
+                                if pro_checkbox(
+                                    ui,
+                                    &mut state.config.low_latency_display,
+                                    "Hiển thị độ trễ thấp (tắt nếu OBS / TikTok quay cửa sổ bị đen)",
+                                ) {
+                                    actions.config_changed = true;
                                 }
 
                                 section_divider(ui);

@@ -1361,6 +1361,7 @@ version = "2.5.0"
 dependencies = [
  "aes",
  "ctr",
+ "promirror-core",
  "promirror-ipc",
  "rand_core",
  "tracing",
@@ -1376,6 +1377,7 @@ dependencies = [
  "image",
  "promirror-airplay",
  "promirror-audio",
+ "promirror-core",
  "promirror-ipc",
  "promirror-media",
  "promirror-usb-ios",
@@ -1390,12 +1392,17 @@ dependencies = [
 name = "promirror-audio"
 version = "2.5.0"
 dependencies = [
+ "promirror-core",
  "promirror-ipc",
  "tracing",
  "tracing-subscriber",
  "windows",
  "windows-core",
 ]
+
+[[package]]
+name = "promirror-core"
+version = "2.5.0"
 
 [[package]]
 name = "promirror-engine-x64"
@@ -1422,6 +1429,7 @@ dependencies = [
 name = "promirror-media"
 version = "2.5.0"
 dependencies = [
+ "promirror-core",
  "promirror-ipc",
  "tracing",
  "tracing-subscriber",

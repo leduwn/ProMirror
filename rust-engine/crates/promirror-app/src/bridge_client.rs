@@ -15,7 +15,9 @@ use windows::Win32::System::JobObjects::{
 
 use winit::event_loop::EventLoopProxy;
 
-use crate::decode_pool::AppWakeEvent;
+use promirror_core::placement::EndReason;
+
+use crate::frames::AppWakeEvent;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -36,6 +38,10 @@ pub enum BridgeEvent {
         connected: bool,
         connect_type: i32,
         name: String,
+        /// The phone's address, when the receiver knows it.
+        addr: Option<String>,
+        /// Why the session ended, if it did.
+        reason: EndReason,
     },
     AirplayWindow {
         id: u64,
@@ -47,6 +53,8 @@ pub enum BridgeEvent {
     StreamOpen {
         stream_id: u32,
         via_usb: bool,
+        /// AirPlay session the stream belongs to, when the receiver says so.
+        session: Option<u64>,
     },
     StreamClose {
         stream_id: u32,
@@ -71,6 +79,18 @@ pub enum BridgeEvent {
     },
 }
 
+/// What the bridge process is asked to do.
+pub struct BridgeOptions<'a> {
+    pub session: &'a str,
+    pub airplay_name: &'a str,
+    pub quality: i32,
+    pub airplay: bool,
+    pub usb: bool,
+    /// First stream and session id. Each process gets its own range, so that nothing left over
+    /// from an earlier one is mistaken for its own.
+    pub id_base: u32,
+}
+
 pub struct BridgeClient {
     child: Option<Child>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -78,13 +98,12 @@ pub struct BridgeClient {
     pub events: mpsc::Receiver<BridgeEvent>,
 }
 
+// The job handle may be used and closed from any thread.
+unsafe impl Send for BridgeClient {}
+
 impl BridgeClient {
     pub fn spawn(
-        session: &str,
-        airplay_name: &str,
-        quality: i32,
-        enable_airplay: bool,
-        enable_usb: bool,
+        options: &BridgeOptions,
         proxy: EventLoopProxy<AppWakeEvent>,
     ) -> Result<Self, String> {
         let bridge_exe = resolve_bridge_exe()?;
@@ -92,23 +111,26 @@ impl BridgeClient {
 
         let mut cmd = Command::new(&bridge_exe);
         cmd.arg("--session")
-            .arg(session)
+            .arg(options.session)
             .arg("--native-dir")
             .arg(&native_dir)
             .arg("--name")
-            .arg(airplay_name)
+            .arg(options.airplay_name)
             .arg("--quality")
-            .arg(quality.to_string())
+            .arg(options.quality.to_string())
+            .arg("--id-base")
+            .arg(options.id_base.to_string())
             .arg("--host-pid")
             .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // The bridge keeps its own log file.
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
-        if !enable_airplay {
+        if !options.airplay {
             cmd.arg("--no-airplay");
         }
-        if !enable_usb {
+        if !options.usb {
             cmd.arg("--no-usb");
         }
 
@@ -146,11 +168,11 @@ impl BridgeClient {
                     for line in reader.lines().map_while(Result::ok) {
                         if let Some(ev) = parse_event_line(&line) {
                             if tx.send(ev).is_err() { return }
-                            let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
+                            let _ = proxy.send_event(AppWakeEvent::Bridge);
                         }
                     }
                     let _ = tx.send(BridgeEvent::Exited);
-                    let _ = proxy.send_event(AppWakeEvent::BridgeEvent);
+                    let _ = proxy.send_event(AppWakeEvent::Bridge);
                 });
         }
 
@@ -171,16 +193,18 @@ impl BridgeClient {
         }
     }
 
-    pub fn disconnect(&self) {
-        self.send_cmd("disconnect");
-    }
-
     pub fn disconnect_id(&self, id: u64) {
         self.send_cmd(&format!("disconnect:{id}"));
     }
 
-    pub fn set_audio_focus(&self, audio_id: u32) {
-        self.send_cmd(&format!("audio_focus:{audio_id}"));
+    /// Makes the phone behind an AirPlay session the one that is heard.
+    pub fn set_audio_focus(&self, session: u64) {
+        self.send_cmd(&format!("audio_focus:{session}"));
+    }
+
+    /// Asks the phone behind an AirPlay session for a keyframe.
+    pub fn request_keyframe(&self, session: u64) {
+        self.send_cmd(&format!("keyframe:{session}"));
     }
 
     pub fn set_quality(&self, quality: i32) {
@@ -470,6 +494,8 @@ fn parse_event_line(line: &str) -> Option<BridgeEvent> {
             connected: json_bool(line, "connected").unwrap_or(false),
             connect_type: json_i64(line, "type").unwrap_or(1) as i32,
             name: json_str(line, "name").unwrap_or_default(),
+            addr: json_str(line, "addr"),
+            reason: EndReason::parse(&json_str(line, "reason").unwrap_or_default()),
         }),
         "airplay_window" => Some(BridgeEvent::AirplayWindow {
             id: json_u64(line, "id").unwrap_or(0),
@@ -481,6 +507,7 @@ fn parse_event_line(line: &str) -> Option<BridgeEvent> {
         "stream_open" => Some(BridgeEvent::StreamOpen {
             stream_id: json_i64(line, "stream_id").unwrap_or(0).max(0) as u32,
             via_usb: json_str(line, "via").map(|v| v == "usb").unwrap_or(false),
+            session: json_u64(line, "id"),
         }),
         "stream_close" => Some(BridgeEvent::StreamClose {
             stream_id: json_i64(line, "stream_id").unwrap_or(0).max(0) as u32,

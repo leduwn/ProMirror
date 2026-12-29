@@ -52,6 +52,34 @@ pub const RVA_IAT_AUS_WX_H264_GET_WIDTH: usize = 0x05D2B0;
 pub const RVA_IAT_AUS_WX_H264_GET_HEIGHT: usize = 0x05D2B4;
 pub const RVA_IAT_AUS_WX_H264_SEND_PACKET: usize = 0x05D2B8;
 
+/// Offset of the slot through which a 32-bit `module` calls `target`, from its import table.
+pub unsafe fn find_iat_slot(module: HMODULE, target: *const c_void) -> Option<usize> {
+    const PE32: u16 = 0x010B;
+    let base = module.0 as usize;
+    let read = |rva: usize| ((base + rva) as *const u32).read_unaligned() as usize;
+    let optional_header = read(0x3C) + 24;
+    if ((base + optional_header) as *const u16).read_unaligned() != PE32 {
+        return None;
+    }
+    let mut descriptor = read(optional_header + 104);
+    if descriptor == 0 {
+        return None;
+    }
+    loop {
+        let mut slot = read(descriptor + 16);
+        if slot == 0 {
+            return None;
+        }
+        while read(slot) != 0 {
+            if read(slot) == target as usize {
+                return Some(slot);
+            }
+            slot += 4;
+        }
+        descriptor += 20;
+    }
+}
+
 /// Patches an IAT slot ONLY if its current entry matches `expected_orig`.
 /// Prevents corrupting `.rdata` if a different DLL build is loaded.
 pub unsafe fn patch_iat_if_matches(

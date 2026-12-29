@@ -1,14 +1,114 @@
 use std::ffi::c_void;
 
-use windows::core::{PCSTR, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use promirror_ipc::ring::{qpc_freq, qpc_now};
+use windows::core::{Result, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling, SetPriorityClass,
-    SetProcessInformation, SetProcessPriorityBoost, ABOVE_NORMAL_PRIORITY_CLASS,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    PROCESS_POWER_THROTTLING_STATE,
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateWaitableTimerExW, GetCurrentProcess, GetProcessInformation,
+    ProcessPowerThrottling, SetEvent, SetPriorityClass, SetProcessInformation,
+    SetProcessPriorityBoost, SetWaitableTimer, WaitForMultipleObjects, ABOVE_NORMAL_PRIORITY_CLASS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    TIMER_ALL_ACCESS,
+};
+
+/// Nanoseconds on the performance counter, the clock display timing is reported in.
+pub fn now_ns() -> i64 {
+    qpc_to_ns(qpc_now())
+}
+
+pub fn qpc_to_ns(ticks: i64) -> i64 {
+    (i128::from(ticks) * 1_000_000_000 / i128::from(qpc_freq())) as i64
+}
+
+/// Keeps the PC and its screen awake while `active`. Belongs to the calling thread.
+pub fn keep_awake(active: bool) {
+    let flags = if active {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) };
+}
+
+/// Wakes one waiting thread. Setting it while nobody waits is remembered.
+pub struct WakeEvent(HANDLE);
+
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+
+impl WakeEvent {
+    pub fn new() -> Result<Self> {
+        unsafe { CreateEventW(None, false, false, None) }.map(Self)
+    }
+
+    pub fn set(&self) {
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Sleeps to within about half a millisecond, which ordinary waits cannot do.
+pub struct PreciseTimer(Option<HANDLE>);
+
+impl PreciseTimer {
+    pub fn new() -> Self {
+        // Windows 10 1803 and later. Older systems use the 1 ms wait timeout below.
+        Self(
+            unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .ok(),
+        )
+    }
+
+    /// Returns when `wake` is set or at `deadline`, a [`now_ns`] time.
+    pub fn wait(&self, wake: &WakeEvent, deadline: i64) {
+        let left = deadline - now_ns();
+        if left <= 0 {
+            return;
+        }
+        let ms = (left as u64).div_ceil(1_000_000).min(60_000) as u32;
+        unsafe {
+            if let Some(timer) = self.0 {
+                let due = -(left / 100).max(1);
+                if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                    WaitForMultipleObjects(&[wake.0, timer], false, ms + 1);
+                    return;
+                }
+            }
+            WaitForMultipleObjects(&[wake.0], false, ms);
+        }
+    }
+}
+
+impl Default for PreciseTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PreciseTimer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.0 {
+            let _ = unsafe { CloseHandle(timer) };
+        }
+    }
+}
 
 type FnAvSetMmThreadCharacteristicsW = unsafe extern "system" fn(PCWSTR, *mut u32) -> HANDLE;
 type FnAvRevertMmThreadCharacteristics = unsafe extern "system" fn(HANDLE) -> i32;

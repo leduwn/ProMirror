@@ -13,7 +13,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{
-    setsockopt, WSAGetLastError, WSASetLastError, AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR,
+    getpeername, setsockopt, WSAGetLastError, WSASetLastError, AF_INET, INVALID_SOCKET, IPPROTO_TCP, SOCKADDR,
     SOCKADDR_IN, SOCKET, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_REUSEADDR, TCP_NODELAY,
 };
 
@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::iat_hook::{
-    patch_iat_if_matches, RVA_IAT_ACCEPT, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W,
+    find_iat_slot, patch_iat_if_matches, RVA_IAT_ACCEPT, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W,
     RVA_IAT_SEND, RVA_IAT_SEND_ARP, RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_ACCEPT,
     RVA_SHAIRPLAY_IAT_SEND, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
 };
@@ -63,6 +63,7 @@ type FnGethostbyname = unsafe extern "system" fn(*const c_char) -> *mut Hostent;
 type FnSendArp = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
 type FnSetsockopt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
 type FnAccept = unsafe extern "system" fn(SOCKET, *mut SOCKADDR, *mut c_int) -> SOCKET;
+type FnRecv = unsafe extern "system" fn(SOCKET, *mut u8, c_int, c_int) -> c_int;
 type FnSend = unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int) -> c_int;
 
 #[repr(C)]
@@ -81,6 +82,9 @@ static ORIG_SEND_ARP: OnceLock<FnSendArp> = OnceLock::new();
 static ORIG_SETSOCKOPT: OnceLock<FnSetsockopt> = OnceLock::new();
 static ORIG_ACCEPT: OnceLock<FnAccept> = OnceLock::new();
 static ORIG_SEND: OnceLock<FnSend> = OnceLock::new();
+static ORIG_RECV: OnceLock<FnRecv> = OnceLock::new();
+/// Told the address of every phone that asks for a sound or picture stream.
+static ON_SETUP: OnceLock<fn(Ipv4Addr)> = OnceLock::new();
 
 /// Target square virtual display size (`W x H`) advertised in AirPlay `GET /info`.
 /// Using a square box (`2560x2560`, `1920x1920`, `1280x1280`) gives iOS full native sharpness
@@ -138,8 +142,9 @@ pub fn preserve_timer_and_boost_priority() {
     }
 }
 
-pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE) -> usize {
+pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE, on_setup: fn(Ipv4Addr)) -> usize {
     let mut applied = 0usize;
+    let _ = ON_SETUP.set(on_setup);
     if let Ok(ws2) = LoadLibraryA(PCSTR(b"ws2_32.dll\0".as_ptr())) {
         if let Some(p) = GetProcAddress(ws2, PCSTR(b"setsockopt\0".as_ptr())) {
             let f: FnSetsockopt = std::mem::transmute(p);
@@ -178,6 +183,21 @@ pub unsafe fn install_shairplay_hooks(h_shairplay: HMODULE) -> usize {
                 "libshairplay!send",
             ) {
                 applied += 1;
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"recv\0".as_ptr())) {
+            let f: FnRecv = std::mem::transmute(p);
+            let _ = ORIG_RECV.set(f);
+            if let Some(slot) = find_iat_slot(h_shairplay, p as *const c_void) {
+                if patch_iat_if_matches(
+                    h_shairplay,
+                    slot,
+                    p as *const c_void,
+                    hooked_recv as *const c_void,
+                    "libshairplay!recv",
+                ) {
+                    applied += 1;
+                }
             }
         }
     }
@@ -356,16 +376,25 @@ unsafe extern "system" fn hooked_load_library_ex_w(
 pub(crate) fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
     let mut out = Vec::new();
     let mut buf_len = 16 * 1024u32;
-    let mut buf = vec![0u8; buf_len as usize];
-    let ret = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            GAA_FLAG_INCLUDE_GATEWAYS,
-            None,
-            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-            &mut buf_len,
-        )
-    };
+    // `u64` elements give the structures the alignment they need.
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ret = u32::MAX;
+    // The first call can fail with the size really needed; adapters may also appear in between.
+    for _ in 0..3 {
+        buf.resize(buf_len as usize / 8 + 1, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            )
+        };
+        if ret != windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW.0 {
+            break;
+        }
+    }
     if ret != 0 {
         return out;
     }
@@ -591,6 +620,33 @@ unsafe extern "system" fn hooked_send(
         }
     }
     orig(s, buf, len, flags)
+}
+
+/// The library does not say which phone a sound stream belongs to, but opens the stream right
+/// after reading that phone's SETUP request.
+unsafe extern "system" fn hooked_recv(
+    s: SOCKET,
+    buf: *mut u8,
+    len: c_int,
+    flags: c_int,
+) -> c_int {
+    const REQUEST: &[u8] = b"SETUP ";
+    let orig = match ORIG_RECV.get() {
+        Some(f) => *f,
+        None => return -1,
+    };
+    let n = orig(s, buf, len, flags);
+    if n >= REQUEST.len() as c_int
+        && std::slice::from_raw_parts(buf, REQUEST.len()) == REQUEST
+    {
+        let mut addr = SOCKADDR_IN::default();
+        let mut size = std::mem::size_of::<SOCKADDR_IN>() as c_int;
+        let known = getpeername(s, &mut addr as *mut SOCKADDR_IN as *mut SOCKADDR, &mut size) == 0;
+        if let (true, Some(on_setup)) = (known && addr.sin_family == AF_INET, ON_SETUP.get()) {
+            on_setup(Ipv4Addr::from(u32::from_be(addr.sin_addr.S_un.S_addr)));
+        }
+    }
+    n
 }
 
 unsafe extern "system" fn hooked_setsockopt(

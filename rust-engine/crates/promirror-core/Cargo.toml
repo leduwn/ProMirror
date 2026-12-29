@@ -1,0 +1,7 @@
+[package]
+name = "promirror-core"
+version.workspace = true
+edition.workspace = true
+
+# Pure decision logic with no OS dependency, so `cargo test -p promirror-core` runs anywhere.
+[dependencies]

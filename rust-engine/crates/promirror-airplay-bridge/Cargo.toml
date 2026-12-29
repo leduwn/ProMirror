@@ -12,6 +12,7 @@ name = "promirror-bridge-x86"
 path = "src/main.rs"
 
 [dependencies]
+promirror-core = { path = "../promirror-core" }
 promirror-ipc = { path = "../promirror-ipc" }
 aes = "0.8"
 ctr = "0.9"

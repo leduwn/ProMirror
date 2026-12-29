@@ -4,33 +4,47 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use promirror_ipc::protocol::{audio_event_name, audio_shm_name, KIND_PCM_AUDIO, MAGIC_AUDIO_RING};
-use promirror_ipc::ring::ShmRingConsumer;
-use windows::core::{PCWSTR, Result, GUID};
+use promirror_core::audio_route::select_audible;
+use promirror_core::jitter::JitterTarget;
+use promirror_core::resampler::{AdaptiveResampler, StereoRing};
+use promirror_ipc::protocol::{
+    audio_event_name, audio_shm_name, KIND_PCM_AUDIO, KIND_STREAM_RESET, MAGIC_AUDIO_RING,
+};
+use promirror_ipc::ring::{qpc_now, ShmRingConsumer};
+use windows::core::{implement, Error, Result, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Performance::QueryPerformanceFrequency;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
-use crate::resampler::{AdaptiveResampler, StereoRing};
+use crate::output::Output;
 
-// WAVE_FORMAT_PCM = 1, WAVE_FORMAT_IEEE_FLOAT = 3, WAVE_FORMAT_EXTENSIBLE = 0xFFFE
-const WF_PCM: u16 = 1;
-const WF_IEEE_FLOAT: u16 = 3;
-const WF_EXTENSIBLE: u16 = 0xFFFE;
+/// Audio source id of everything that arrives through the 32-bit bridge. Native receivers use
+/// their stream id, which is always larger.
+pub const BRIDGE_SOURCE: u32 = 1;
+/// Stream ids of phones connected by cable, whose sound arrives evenly.
+const USB_SOURCES: std::ops::Range<u32> = 10_000..20_000;
 
-// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71}
-const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
+/// Lateness to allow for before any has been measured.
+const WIFI_JITTER_MS: f64 = 12.0;
+const USB_JITTER_MS: f64 = 5.0;
+/// A source that has sent nothing for this long no longer competes for the output.
+const SOURCE_SILENT_MS: f64 = 500.0;
+/// The sound card always has at least this much queued.
+const MIN_QUEUED_MS: f64 = 5.0;
+const EVENT_TIMEOUT_MS: u32 = 50;
+const DEAD_DEVICE_MS: u32 = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
@@ -48,6 +62,17 @@ pub struct AudioTelemetry {
     pub overruns: AtomicU64,
     pub packets_received: AtomicU64,
     pub buffer_ms_x10: AtomicU32,
+    /// Everything between a packet's arrival and the sound card: buffer plus device queue.
+    pub latency_ms_x10: AtomicU32,
+}
+
+/// Sound handed over by a native receiver in this process.
+struct DirectPcm {
+    source: u32,
+    arrival_qpc: i64,
+    rate: u32,
+    channels: u32,
+    pcm: Vec<u8>,
 }
 
 pub struct AudioControl {
@@ -55,7 +80,9 @@ pub struct AudioControl {
     pub muted: AtomicBool,
     pub stop: AtomicBool,
     pub telemetry: AudioTelemetry,
-    direct_queue: Mutex<VecDeque<(u32, u32, Vec<u8>)>>,
+    /// Source to be heard when several are playing; 0 leaves the choice to the player.
+    focus: AtomicU32,
+    direct_queue: Mutex<VecDeque<DirectPcm>>,
 }
 
 impl AudioControl {
@@ -65,31 +92,35 @@ impl AudioControl {
             muted: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             telemetry: AudioTelemetry::default(),
+            focus: AtomicU32::new(0),
             direct_queue: Mutex::new(VecDeque::with_capacity(32)),
         })
     }
 
-    /// Push raw 16-bit interleaved LPCM directly from a native 64-bit receiver (e.g., `promirror-usb-ios`)
-    /// bypassing shared-memory IPC. Survives audio output device switches automatically.
-    pub fn push_direct_pcm(&self, sample_rate: u32, channels: u32, pcm: Vec<u8>) {
+    /// Hands over 16-bit interleaved PCM from a native receiver, bypassing shared memory.
+    /// `source` is the receiver's stream id.
+    pub fn push_direct_pcm(&self, source: u32, rate: u32, channels: u32, pcm: Vec<u8>) {
         if pcm.is_empty() {
             return;
         }
+        let packet = DirectPcm { source, arrival_qpc: qpc_now(), rate, channels, pcm };
         if let Ok(mut q) = self.direct_queue.lock() {
             if q.len() >= 32 {
                 q.pop_front();
-                self.telemetry.overruns.fetch_add(1, Ordering::Relaxed);
             }
-            q.push_back((sample_rate, channels, pcm));
+            q.push_back(packet);
         }
     }
 
-    fn drain_direct_pcm(&self, out: &mut Vec<(u32, u32, Vec<u8>)>) {
+    fn drain_direct_pcm(&self, out: &mut Vec<DirectPcm>) {
         if let Ok(mut q) = self.direct_queue.lock() {
-            while let Some(item) = q.pop_front() {
-                out.push(item);
-            }
+            out.extend(q.drain(..));
         }
+    }
+
+    /// Chooses which source is heard: [`BRIDGE_SOURCE`] or a native receiver's stream id.
+    pub fn set_focus(&self, source: u32) {
+        self.focus.store(source, Ordering::Relaxed);
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -240,209 +271,336 @@ unsafe fn wasapi_loop(
     let a_shm = audio_shm_name(session);
     let a_evt = audio_event_name(session);
     let consumer = ShmRingConsumer::create(&a_shm, &a_evt, MAGIC_AUDIO_RING, 2 * 1024 * 1024)?;
+    let mut player = Player::new(consumer);
 
     while !control.stop.load(Ordering::Acquire) {
-        if let Err(e) = wasapi_session_loop(&consumer, device_query, control) {
-            tracing::warn!(?e, "WASAPI audio session interrupted; retrying in 250ms");
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Err(e) = play_on_device(device_query, &mut player, control) {
+            tracing::warn!(?e, "audio output interrupted; reopening in 250 ms");
+            thread::sleep(Duration::from_millis(250));
         }
     }
     Ok(())
 }
 
-unsafe fn wasapi_session_loop(
-    consumer: &ShmRingConsumer,
+/// Plays until the engine stops, the device fails, or a better device should be used.
+unsafe fn play_on_device(
     device_query: Option<&str>,
+    player: &mut Player,
     control: &AudioControl,
 ) -> Result<()> {
     let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let device = select_device(&enumerator, device_query)?;
-    let dev_name = read_device_friendly_name(&device).unwrap_or_else(|| "Default Audio".into());
-
-    let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-    let mix_fmt_ptr = audio_client.GetMixFormat()?;
-    let mix_fmt = *mix_fmt_ptr;
-    let out_rate = mix_fmt.nSamplesPerSec;
-    let out_channels = mix_fmt.nChannels as usize;
-    let is_float = is_format_ieee_float(mix_fmt_ptr);
-
-    // 20 ms shared-mode buffer (event-driven -> ~10ms actual wakeup cadence on Windows 11).
-    audio_client.Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        200_000,
-        0,
-        mix_fmt_ptr,
-        None,
-    )?;
-    CoTaskMemFree(Some(mix_fmt_ptr as *const c_void));
-
-    let buf_frames = audio_client.GetBufferSize()?;
-    let wake_evt = CreateEventW(None, false, false, PCWSTR::null())?;
-    audio_client.SetEventHandle(wake_evt)?;
-    let render_client: IAudioRenderClient = audio_client.GetService()?;
-
+    // Watching starts before choosing, so that no change is missed in between.
+    let changes = DeviceChanges::watch(&enumerator);
+    let (device, wanted) = select_device(&enumerator, device_query)?;
+    let output = Output::open(&device)?;
+    player.resampler.restart_output();
+    let out_rate = output.rate;
     control.telemetry.out_sample_rate.store(out_rate, Ordering::Relaxed);
     control
         .telemetry
         .out_channels
-        .store(out_channels as u32, Ordering::Relaxed);
-
+        .store(output.channels as u32, Ordering::Relaxed);
     tracing::info!(
-        device = %dev_name,
-        out_rate,
-        out_channels,
-        is_float,
-        buf_frames,
-        "WASAPI low-latency audio output started (MMCSS Pro Audio)"
+        device = %read_device_friendly_name(&device).unwrap_or_else(|| "Default Audio".into()),
+        rate = out_rate,
+        channels = output.channels,
+        period_ms = output.period_ms(),
+        buffer_frames = output.buffer_frames,
+        "audio output started"
     );
 
-    audio_client.Start()?;
-
-    let mut ring = StereoRing::new(16384); // ~370ms max capacity @ 44.1kHz
-    let mut resampler = AdaptiveResampler::new(28.0);
-    let mut in_rate: u32 = 44100;
-    let mut pkt_buf = Vec::with_capacity(16 * 1024);
-    let mut direct_batch: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(16);
-    let mut mix_scratch: Vec<[f32; 2]> = Vec::with_capacity(buf_frames as usize);
+    // Data is queued for this many periods, so the thread may be that much late.
+    let mut periods = (MIN_QUEUED_MS / output.period_ms()).ceil().max(1.0) as u32;
+    let mut late_wakes = 0;
+    let mut late_since = Instant::now();
+    let mut last_fill = Instant::now();
+    let mut missed_events = 0;
+    output.start(periods)?;
 
     while !control.stop.load(Ordering::Acquire) {
-        let wait = WaitForSingleObject(wake_evt, 50);
-
-        // Drain all arrived PCM packets from Shared Memory immediately.
-        while let Some(hdr) = consumer.try_pop(&mut pkt_buf) {
-            if hdr.kind == KIND_PCM_AUDIO && !pkt_buf.is_empty() {
-                let r = if hdr.width_or_rate >= 8000 {
-                    hdr.width_or_rate
-                } else {
-                    44100
-                };
-                if r != in_rate {
-                    in_rate = r;
-                    ring.clear();
-                    resampler.reset();
-                }
-                // AirPlay Wi-Fi audio arrives over UDP with 25-35ms burst jitter; 42ms target
-                // keeps latency crisp while eliminating Wi-Fi underrun crackles.
-                resampler.set_target_fill_ms(42.0);
-                let ch = if hdr.height_or_ch >= 1 {
-                    hdr.height_or_ch
-                } else {
-                    2
-                };
-                ring.push_i16_bytes(&pkt_buf, ch);
-                control
-                    .telemetry
-                    .packets_received
-                    .fetch_add(1, Ordering::Relaxed);
-                control.telemetry.in_sample_rate.store(in_rate, Ordering::Relaxed);
+        if changes.should_reopen(wanted) {
+            tracing::info!("audio devices changed; choosing the output again");
+            return Ok(());
+        }
+        let signalled = output.wait(EVENT_TIMEOUT_MS);
+        player.receive(control);
+        if signalled {
+            missed_events = 0;
+        } else {
+            missed_events += 1;
+            if missed_events * EVENT_TIMEOUT_MS >= DEAD_DEVICE_MS {
+                return Err(Error::new(E_FAIL, "sound card stopped asking for data"));
             }
         }
 
-        // Also drain zero-IPC direct PCM packets pushed by native 64-bit receivers (e.g., USB iOS).
-        direct_batch.clear();
-        control.drain_direct_pcm(&mut direct_batch);
-        for (rate, ch, bytes) in direct_batch.drain(..) {
-            let r = if rate >= 8000 { rate } else { 48000 };
-            if r != in_rate {
-                in_rate = r;
-                ring.clear();
-                resampler.reset();
+        let queue_frames = (periods * output.period_frames).min(output.buffer_frames);
+        let queue_ms = queue_frames as f64 * 1000.0 / out_rate as f64;
+        if last_fill.elapsed().as_secs_f64() * 1000.0 > queue_ms + output.period_ms() {
+            // The device wanted more than was queued before this thread got to run. If the PC keeps doing that, trade
+            // one period of latency for sound without gaps.
+            if late_since.elapsed() > Duration::from_secs(10) {
+                late_since = Instant::now();
+                late_wakes = 0;
             }
-            // Wired USB audio arrives smoothly paced; keep ultra-tight 24ms buffer.
-            resampler.set_target_fill_ms(24.0);
-            let channels = if ch >= 1 { ch } else { 2 };
-            ring.push_i16_bytes(&bytes, channels);
-            control
-                .telemetry
-                .packets_received
-                .fetch_add(1, Ordering::Relaxed);
-            control.telemetry.in_sample_rate.store(in_rate, Ordering::Relaxed);
-        }
-
-        if wait != WAIT_OBJECT_0 {
-            continue;
-        }
-
-        let padding = match audio_client.GetCurrentPadding() {
-            Ok(p) => p,
-            Err(e) => {
-                // Device invalidated/unplugged -> cleanly break and auto-reconnect in outer loop.
-                let _ = audio_client.Stop();
-                let _ = CloseHandle(wake_evt);
-                return Err(e);
+            late_wakes += 1;
+            if late_wakes >= 3 && queue_frames < output.buffer_frames {
+                periods += 1;
+                late_wakes = 0;
+                tracing::info!(periods, "audio thread runs late; queueing more");
             }
-        };
-        let avail = buf_frames.saturating_sub(padding) as usize;
-        if avail == 0 {
-            continue;
         }
+        last_fill = Instant::now();
 
-        mix_scratch.resize(avail, [0.0, 0.0]);
-        let gain = control.effective_gain();
-        resampler.process(&mut ring, in_rate, out_rate, gain, &mut mix_scratch);
-
-        if let Ok(dst_ptr) = render_client.GetBuffer(avail as u32) {
-            if is_float {
-                let out_f32 =
-                    std::slice::from_raw_parts_mut(dst_ptr as *mut f32, avail * out_channels);
-                for (i, &[l, r]) in mix_scratch.iter().enumerate() {
-                    let base = i * out_channels;
-                    if out_channels == 1 {
-                        out_f32[base] = 0.5 * (l + r);
-                    } else {
-                        out_f32[base] = l;
-                        out_f32[base + 1] = r;
-                        for c in 2..out_channels {
-                            out_f32[base + c] = 0.0;
-                        }
-                    }
-                }
-            } else {
-                let out_i16 =
-                    std::slice::from_raw_parts_mut(dst_ptr as *mut i16, avail * out_channels);
-                for (i, &[l, r]) in mix_scratch.iter().enumerate() {
-                    let li = (l * 32767.0) as i16;
-                    let ri = (r * 32767.0) as i16;
-                    let base = i * out_channels;
-                    if out_channels == 1 {
-                        out_i16[base] = ((l + r) * 16383.5) as i16;
-                    } else {
-                        out_i16[base] = li;
-                        out_i16[base + 1] = ri;
-                        for c in 2..out_channels {
-                            out_i16[base + c] = 0;
-                        }
-                    }
-                }
-            }
-            let _ = render_client.ReleaseBuffer(avail as u32, 0);
+        let want = queue_frames.saturating_sub(output.padding()?);
+        if want > 0 {
+            let samples = player.render(want as usize, out_rate, output.period_ms(), control);
+            output.write(samples)?;
         }
+        player.report(queue_ms, control);
+    }
+    Ok(())
+}
 
-        let buf_ms_x10 = ((ring.len() as f64) * 10_000.0 / (in_rate.max(8000) as f64)) as u32;
-        control
-            .telemetry
-            .buffer_ms_x10
-            .store(buf_ms_x10, Ordering::Relaxed);
-        control
-            .telemetry
-            .underruns
-            .store(ring.underruns, Ordering::Relaxed);
-        control
-            .telemetry
-            .overruns
-            .store(ring.overruns, Ordering::Relaxed);
+/// Tracks changes to the set of sound devices.
+struct DeviceChanges {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    flags: Arc<ChangeFlags>,
+}
+
+#[derive(Default)]
+struct ChangeFlags {
+    default_changed: AtomicBool,
+    devices_changed: AtomicBool,
+}
+
+impl DeviceChanges {
+    fn watch(enumerator: &IMMDeviceEnumerator) -> Self {
+        let flags = Arc::new(ChangeFlags::default());
+        let client: IMMNotificationClient = DeviceListener { flags: flags.clone() }.into();
+        if let Err(e) = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) } {
+            tracing::warn!(?e, "cannot follow sound device changes");
+        }
+        Self { enumerator: enumerator.clone(), client, flags }
     }
 
-    let _ = audio_client.Stop();
-    let _ = CloseHandle(wake_evt);
-    Ok(())
+    fn should_reopen(&self, wanted: Wanted) -> bool {
+        match wanted {
+            Wanted::Default => self.flags.default_changed.load(Ordering::Acquire),
+            Wanted::Chosen => false,
+            // The chosen device may be back.
+            Wanted::Missing => {
+                self.flags.default_changed.load(Ordering::Acquire)
+                    || self.flags.devices_changed.load(Ordering::Acquire)
+            }
+        }
+    }
+}
+
+impl Drop for DeviceChanges {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceListener {
+    flags: Arc<ChangeFlags>,
+}
+
+#[allow(non_snake_case)]
+impl IMMNotificationClient_Impl for DeviceListener_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
+        self.flags.devices_changed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> Result<()> {
+        self.flags.devices_changed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> Result<()> {
+        if flow == eRender && role == eConsole {
+            self.flags.default_changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// How the opened device relates to the user's choice.
+#[derive(Clone, Copy, PartialEq)]
+enum Wanted {
+    Default,
+    Chosen,
+    /// The chosen device is not present; the default one stands in for it.
+    Missing,
+}
+
+/// Sound received from phones, on its way to the sound card.
+struct Player {
+    consumer: ShmRingConsumer,
+    ring: StereoRing,
+    resampler: AdaptiveResampler,
+    jitter: JitterTarget,
+    in_rate: u32,
+    /// Source being heard, and when each source last sent something.
+    source: u32,
+    heard: Vec<(u32, f64)>,
+    /// Session inside the bridge that the current sound comes from.
+    bridge_audio_id: u32,
+    ticks_per_ms: f64,
+    packet: Vec<u8>,
+    direct: Vec<DirectPcm>,
+    mixed: Vec<[f32; 2]>,
+}
+
+impl Player {
+    fn new(consumer: ShmRingConsumer) -> Self {
+        let mut freq = 0i64;
+        unsafe {
+            let _ = QueryPerformanceFrequency(&mut freq);
+        }
+        Self {
+            consumer,
+            ring: StereoRing::new(16384), // ~370 ms at 44.1 kHz
+            resampler: AdaptiveResampler::new(28.0),
+            jitter: JitterTarget::new(WIFI_JITTER_MS),
+            in_rate: 44100,
+            source: 0,
+            heard: Vec::with_capacity(8),
+            bridge_audio_id: 0,
+            ticks_per_ms: (freq.max(1000) as f64) / 1000.0,
+            packet: Vec::with_capacity(16 * 1024),
+            direct: Vec::with_capacity(32),
+            mixed: Vec::with_capacity(4096),
+        }
+    }
+
+    fn receive(&mut self, control: &AudioControl) {
+        let mut packet = std::mem::take(&mut self.packet);
+        while let Some(hdr) = self.consumer.try_pop(&mut packet) {
+            match hdr.kind {
+                KIND_PCM_AUDIO if !packet.is_empty() => {
+                    if hdr._reserved != self.bridge_audio_id {
+                        self.bridge_audio_id = hdr._reserved;
+                        if self.source == BRIDGE_SOURCE {
+                            self.restart(WIFI_JITTER_MS);
+                        }
+                    }
+                    let rate = if hdr.width_or_rate >= 8000 { hdr.width_or_rate } else { 44100 };
+                    let channels = hdr.height_or_ch.max(1);
+                    self.accept(BRIDGE_SOURCE, hdr.capture_qpc, rate, channels, &packet, control);
+                }
+                KIND_STREAM_RESET
+                    if self.source == BRIDGE_SOURCE && hdr._reserved == self.bridge_audio_id =>
+                {
+                    self.ring.clear();
+                    self.resampler.reset();
+                }
+                _ => {}
+            }
+        }
+        self.packet = packet;
+
+        let mut direct = std::mem::take(&mut self.direct);
+        control.drain_direct_pcm(&mut direct);
+        for p in direct.drain(..) {
+            let rate = if p.rate >= 8000 { p.rate } else { 48000 };
+            self.accept(p.source, p.arrival_qpc, rate, p.channels.max(1), &p.pcm, control);
+        }
+        self.direct = direct;
+    }
+
+    /// Queues sound from `source` if that is the one to be heard.
+    fn accept(
+        &mut self,
+        source: u32,
+        arrival_qpc: i64,
+        rate: u32,
+        channels: u32,
+        pcm: &[u8],
+        control: &AudioControl,
+    ) {
+        let now_ms = arrival_qpc as f64 / self.ticks_per_ms;
+        match self.heard.iter_mut().find(|(s, _)| *s == source) {
+            Some(entry) => entry.1 = now_ms,
+            None => self.heard.push((source, now_ms)),
+        }
+        self.heard.retain(|(_, at)| now_ms - at < SOURCE_SILENT_MS);
+        let focus = control.focus.load(Ordering::Relaxed);
+        let audible = select_audible(focus, self.source, self.heard.iter().map(|(s, _)| *s));
+        if audible != self.source {
+            self.source = audible;
+            self.restart(if USB_SOURCES.contains(&audible) { USB_JITTER_MS } else { WIFI_JITTER_MS });
+        }
+        if source != audible {
+            return;
+        }
+        if rate != self.in_rate {
+            self.in_rate = rate;
+            self.ring.clear();
+            self.resampler.reset();
+        }
+        let frames = pcm.len() / (channels as usize * 2);
+        self.jitter.on_packet(now_ms, frames as f64 * 1000.0 / rate as f64);
+        self.ring.push_i16_bytes(pcm, channels);
+        control.telemetry.in_sample_rate.store(rate, Ordering::Relaxed);
+        control.telemetry.packets_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn restart(&mut self, jitter_floor_ms: f64) {
+        self.ring.clear();
+        self.resampler.reset();
+        self.jitter = JitterTarget::new(jitter_floor_ms);
+    }
+
+    fn render(
+        &mut self,
+        frames: usize,
+        out_rate: u32,
+        period_ms: f64,
+        control: &AudioControl,
+    ) -> &[[f32; 2]] {
+        self.mixed.resize(frames, [0.0; 2]);
+        self.resampler
+            .set_fill(self.jitter.target_ms(period_ms), self.jitter.packet_ms());
+        self.resampler.process(
+            &mut self.ring,
+            self.in_rate,
+            out_rate,
+            control.effective_gain(),
+            &mut self.mixed,
+        );
+        &self.mixed
+    }
+
+    fn report(&self, queue_ms: f64, control: &AudioControl) {
+        let t = &control.telemetry;
+        let buffered = self.ring.len() as f64 * 1000.0 / self.in_rate as f64;
+        t.buffer_ms_x10.store((buffered * 10.0) as u32, Ordering::Relaxed);
+        t.latency_ms_x10
+            .store(((buffered + queue_ms) * 10.0) as u32, Ordering::Relaxed);
+        t.underruns.store(self.ring.underruns, Ordering::Relaxed);
+        t.overruns.store(self.ring.overruns, Ordering::Relaxed);
+    }
 }
 
 unsafe fn select_device(
     enumerator: &IMMDeviceEnumerator,
     query: Option<&str>,
-) -> Result<IMMDevice> {
+) -> Result<(IMMDevice, Wanted)> {
+    let mut wanted = Wanted::Default;
     if let Some(q) = query {
         let q_low = q.trim().to_ascii_lowercase();
         if !q_low.is_empty() && q_low != "default" {
@@ -461,30 +619,15 @@ unsafe fn select_device(
                         .unwrap_or_default();
                     let name = read_device_friendly_name(&dev).unwrap_or_default();
                     if id.eq_ignore_ascii_case(q) || name.to_ascii_lowercase().contains(&q_low) {
-                        return Ok(dev);
+                        return Ok((dev, Wanted::Chosen));
                     }
                 }
             }
+            wanted = Wanted::Missing;
             tracing::warn!(query = q, "requested audio device not found; falling back to default");
         }
     }
-    enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
-}
-
-unsafe fn is_format_ieee_float(fmt: *const WAVEFORMATEX) -> bool {
-    let wf = *fmt;
-    if wf.wFormatTag == WF_IEEE_FLOAT {
-        return true;
-    }
-    if wf.wFormatTag == WF_PCM {
-        return false;
-    }
-    if wf.wFormatTag == WF_EXTENSIBLE && wf.cbSize >= 22 {
-        let ext = &*(fmt as *const WAVEFORMATEXTENSIBLE);
-        let sub = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
-        return sub == SUBTYPE_IEEE_FLOAT;
-    }
-    false
+    Ok((enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?, wanted))
 }
 
 struct ProAudioMmcssGuard {

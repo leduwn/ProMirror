@@ -1,6 +1,7 @@
 //! Strict RFC 3550 RTP Audio packet parser, RAOP codec helpers, and AirPlay UDP NTP Timing codec.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
@@ -28,10 +29,15 @@ impl AudioCodec {
 }
 
 /// Returns the current 64-bit NTP timestamp (`[seconds: u32 BE][fraction: u32 BE]`).
+///
+/// The wall clock is read once and then carried on by the monotonic clock. The phone paces its
+/// stream by this value, so it must not jump when Windows corrects the time.
 pub fn now_ntp_timestamp() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    static START: OnceLock<(Instant, Duration)> = OnceLock::new();
+    let (at, wall) = START.get_or_init(|| {
+        (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+    });
+    let dur = *wall + at.elapsed();
     let secs = dur.as_secs().wrapping_add(NTP_UNIX_OFFSET_SECS) as u32;
     let frac = (((dur.subsec_nanos() as u64) << 32) / 1_000_000_000) as u32;
     ((secs as u64) << 32) | (frac as u64)
@@ -56,6 +62,16 @@ pub fn build_ntp_timing_response(req: &[u8], recv_ntp: u64, send_ntp: u64) -> Op
     // bytes 24..32 = Transmit Timestamp (t3)
     resp[24..32].copy_from_slice(&send_ntp.to_be_bytes());
     Some(resp)
+}
+
+/// Builds the 32-byte Timing Request (`0x80 0xD2`) a receiver sends to the phone's timing port.
+pub fn build_ntp_timing_request(send_ntp: u64) -> [u8; 32] {
+    let mut req = [0u8; 32];
+    req[0] = 0x80;
+    req[1] = 0xD2;
+    req[3] = 0x07;
+    req[24..32].copy_from_slice(&send_ntp.to_be_bytes());
+    req
 }
 
 /// Builds an 8-byte AirPlay RTCP Retransmit Request (`0x80 0xD5`) asking the iPhone's
@@ -332,6 +348,16 @@ mod tests {
             parse_rtp_audio(&pkt, AudioCodec::Lpcm16Stereo),
             Err(RtpAudioError::UnalignedLpcm16)
         );
+    }
+
+    #[test]
+    fn timing_request_is_answered_with_its_own_send_time() {
+        let sent = now_ntp_timestamp();
+        let request = build_ntp_timing_request(sent);
+        let reply = build_ntp_timing_response(&request, sent + 1, sent + 2).unwrap();
+        assert_eq!(reply[1], 0xD3);
+        assert_eq!(reply[8..16], sent.to_be_bytes());
+        assert!(now_ntp_timestamp() >= sent);
     }
 
     #[test]

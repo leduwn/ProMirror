@@ -240,9 +240,10 @@ pub fn build_setup_audio_response_bplist(
 }
 
 /// Encodes combined `SETUP` response Binary Plist advertising video/audio/timing ports.
+/// `audio_ports` holds the audio data port and control port.
 pub fn build_setup_response_bplist(
     video_port: u16,
-    audio_port: Option<u16>,
+    audio_ports: Option<(u16, u16)>,
     timing_port: u16,
     event_port: u16,
 ) -> Result<Vec<u8>, plist::Error> {
@@ -256,13 +257,13 @@ pub fn build_setup_response_bplist(
     s_vid.insert("dataPort".into(), Value::Integer((video_port as u64).into()));
     streams.push(Value::Dictionary(s_vid));
 
-    if let Some(aport) = audio_port {
+    if let Some((data_port, control_port)) = audio_ports {
         let mut s_aud = Dictionary::new();
         s_aud.insert("type".into(), Value::Integer(96u64.into()));
-        s_aud.insert("dataPort".into(), Value::Integer((aport as u64).into()));
+        s_aud.insert("dataPort".into(), Value::Integer((data_port as u64).into()));
         s_aud.insert(
             "controlPort".into(),
-            Value::Integer(((aport.saturating_add(1)) as u64).into()),
+            Value::Integer((control_port as u64).into()),
         );
         streams.push(Value::Dictionary(s_aud));
     }
@@ -430,7 +431,7 @@ mod tests {
         assert_eq!(parsed.stream_connection_id, Some(123456789));
         assert_eq!(parsed.stream_types, vec![110]);
 
-        let resp = build_setup_response_bplist(36000, Some(36001), 36002, 0).unwrap();
+        let resp = build_setup_response_bplist(36000, Some((36001, 36007)), 36002, 0).unwrap();
         assert!(resp.starts_with(b"bplist00"));
     }
 }

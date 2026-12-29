@@ -184,7 +184,7 @@ fn main() {
                 } => {
                     println!("[airplay #{session_id}] Volume: {volume_db:.1} dB");
                 }
-                AirPlayEvent::ClientDisconnected { session_id, reason } => {
+                AirPlayEvent::ClientDisconnected { session_id, reason, .. } => {
                     println!("[airplay #{session_id}] Disconnected: {reason}");
                 }
             },
