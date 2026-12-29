@@ -189,12 +189,15 @@ impl ActiveMirrorSession {
 struct SharedState {
     mirror_port: AtomicU32,
     event_port: AtomicU32,
+    external_mirror: AtomicBool,
     next_session_id: AtomicU64,
     pending_keys: Mutex<HashMap<Ipv4Addr, PendingMirrorKey>>,
     key_cv: Condvar,
     latest_key: Mutex<Option<(Ipv4Addr, PendingMirrorKey)>>,
     client_meta: Mutex<HashMap<Ipv4Addr, ClientMeta>>,
     active_sessions: Mutex<HashMap<u64, ActiveMirrorSession>>,
+    /// Sessions owned directly by 64-bit `ProMirror.exe` (Zero-SHM external mirror video mode).
+    external_sessions: Mutex<HashMap<u64, Ipv4Addr>>,
     /// The phone that most recently connected, and when.
     last_contact: Mutex<Option<(Ipv4Addr, Instant)>>,
     /// Phones whose session ended without them stopping it, and when.
@@ -226,18 +229,42 @@ fn shared_state() -> &'static Arc<SharedState> {
         Arc::new(SharedState {
             mirror_port: AtomicU32::new(36000),
             event_port: AtomicU32::new(36001),
+            external_mirror: AtomicBool::new(false),
             next_session_id: AtomicU64::new(1001),
             pending_keys: Mutex::new(HashMap::new()),
             key_cv: Condvar::new(),
             latest_key: Mutex::new(None),
             client_meta: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashMap::new()),
+            external_sessions: Mutex::new(HashMap::new()),
             last_contact: Mutex::new(None),
             broken: Mutex::new(HashMap::new()),
             event_channels: Mutex::new(HashMap::new()),
             next_cseq: AtomicU32::new(1),
         })
     })
+}
+
+fn hex_16(bytes: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn register_external_session(id: u64, ip: Ipv4Addr) {
+    if let Ok(mut map) = shared_state().external_sessions.lock() {
+        map.insert(id, ip);
+    }
+    note_contact(ip);
+}
+
+pub fn unregister_external_session(id: u64) {
+    if let Ok(mut map) = shared_state().external_sessions.lock() {
+        map.remove(&id);
+    }
 }
 
 unsafe fn parse_remote_ipv4(remote_addr: *const u8) -> Ipv4Addr {
@@ -273,11 +300,18 @@ unsafe extern "C" fn cb_audio_init(
     samplerate: c_int,
 ) -> *mut c_void {
     let st = shared_state();
-    let phones: Vec<Ipv4Addr> = st
+    let mut phones: Vec<Ipv4Addr> = st
         .active_sessions
         .lock()
         .map(|m| m.values().map(|s| s.ip).collect())
         .unwrap_or_default();
+    if let Ok(ext) = st.external_sessions.lock() {
+        for &ip in ext.values() {
+            if !phones.contains(&ip) {
+                phones.push(ip);
+            }
+        }
+    }
     let last_contact = st.last_contact.lock().ok().and_then(|l| *l);
     let audio_id = media_hooks::alloc_audio_id(
         &phones,
@@ -390,6 +424,25 @@ unsafe extern "C" fn cb_mirror_start(
         created: Instant::now(),
     };
     let st = shared_state();
+    if st.external_mirror.load(Ordering::Acquire) {
+        let meta = st
+            .client_meta
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&ip).cloned())
+            .unwrap_or_default();
+        emit_event(&format!(
+            r#"{{"ev":"mirror_key","ip":"{}","key":"{}","iv":"{}","name":"{}","model":"{}","os":"{}"}}"#,
+            ip,
+            hex_16(&key),
+            hex_16(&iv),
+            json_escape(&meta.name),
+            json_escape(&meta.model),
+            json_escape(&meta.os_ver),
+        ));
+        tracing::info!(%ip, "forwarded FairPlay mirror key/iv to 64-bit host (Zero-SHM video)");
+        return;
+    }
     if let Ok(mut map) = st.pending_keys.lock() {
         map.insert(ip, entry.clone());
     }
@@ -506,6 +559,12 @@ unsafe extern "C" fn cb_raop_log(_cls: *mut c_void, level: c_int, msg: *const c_
 }
 
 fn control_connection_closed(ip: Ipv4Addr) {
+    if shared_state().external_mirror.load(Ordering::Acquire) {
+        if !ip.is_unspecified() {
+            emit_event(&format!(r#"{{"ev":"mirror_stop","ip":"{ip}"}}"#));
+        }
+        return;
+    }
     let Ok(map) = shared_state().active_sessions.lock() else { return };
     let phone = map.iter().filter(|(_, s)| s.ip == ip && !ip.is_unspecified());
     for (session_id, sess) in phone {
@@ -1125,6 +1184,7 @@ impl DirectShairplayHost {
         server_name: &str,
         start_port: u16,
         raop_prefix: &str,
+        external_mirror_port: Option<u16>,
     ) -> Result<Self, String> {
         let dll_path = native_dir.join("libshairplay-1.dll");
         if !dll_path.is_file() {
@@ -1134,15 +1194,23 @@ impl DirectShairplayHost {
         let (hwaddr, mac_colon) = select_hwaddr(server_name);
         MAC_CSTR.store(CString::new(mac_colon.as_str()).unwrap().into_raw(), Ordering::Release);
 
-        // 1. Bind Pure-Rust Mirroring Video TCP Server (port 36000+) & Event TCP Server (port 36001+)
-        let (mirror_listener, mirror_port) =
-            bind_first_free(36000, 64).map_err(|e| format!("bind mirror port failed: {e}"))?;
-        let (event_listener, event_port) = bind_first_free(mirror_port + 1, 64)
+        // 1. Bind Mirroring Video TCP Server (unless 64-bit ProMirror.exe owns it for Zero-SHM!)
+        //    & Event TCP Server (port 36001+)
+        let st = shared_state();
+        let (mirror_listener, mirror_port) = if let Some(ext_port) = external_mirror_port {
+            st.external_mirror.store(true, Ordering::Release);
+            (None, ext_port)
+        } else {
+            st.external_mirror.store(false, Ordering::Release);
+            let (l, p) =
+                bind_first_free(36000, 64).map_err(|e| format!("bind mirror port failed: {e}"))?;
+            let _ = l.set_nonblocking(true);
+            (Some(l), p)
+        };
+        let (event_listener, event_port) = bind_first_free(mirror_port.saturating_add(1), 64)
             .map_err(|e| format!("bind event port failed: {e}"))?;
-        let _ = mirror_listener.set_nonblocking(true);
         let _ = event_listener.set_nonblocking(true);
 
-        let st = shared_state();
         st.mirror_port.store(mirror_port as u32, Ordering::Release);
         st.event_port.store(event_port as u32, Ordering::Release);
 
@@ -1256,31 +1324,33 @@ impl DirectShairplayHost {
             }
         };
 
-        // 4. Spawn Pure-Rust TCP accept loops for Mirroring Video (`mirror_port`) & Event (`event_port`)
+        // 4. Spawn Pure-Rust TCP accept loops for Mirroring Video (only when not external) & Event (`event_port`)
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_m = stop_flag.clone();
-        let mirror_thread = thread::Builder::new()
-            .name("airplay-mirror-accept".into())
-            .spawn(move || {
-                while !stop_m.load(Ordering::Relaxed) {
-                    match mirror_listener.accept() {
-                        Ok((stream, peer)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let s_stop = stop_m.clone();
-                            let _ = thread::Builder::new()
-                                .name(format!("mirror-rx-{peer}"))
-                                .spawn(move || run_mirror_client_session(stream, peer, s_stop));
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(20));
+        let mirror_thread = mirror_listener.and_then(|listener| {
+            thread::Builder::new()
+                .name("airplay-mirror-accept".into())
+                .spawn(move || {
+                    while !stop_m.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((stream, peer)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let s_stop = stop_m.clone();
+                                let _ = thread::Builder::new()
+                                    .name(format!("mirror-rx-{peer}"))
+                                    .spawn(move || run_mirror_client_session(stream, peer, s_stop));
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(20));
+                            }
                         }
                     }
-                }
-            })
-            .ok();
+                })
+                .ok()
+        });
 
         let stop_e = stop_flag.clone();
         let event_thread = thread::Builder::new()
@@ -1381,9 +1451,13 @@ impl DirectShairplayHost {
         }
     }
 
-    /// Address of the phone behind a session id.
+    /// Address of the phone behind a session id (works for both bridge-owned and 64-bit external sessions).
     pub fn session_ip(&self, id: u64) -> Option<Ipv4Addr> {
-        shared_state().active_sessions.lock().ok()?.get(&id).map(|s| s.ip)
+        let st = shared_state();
+        if let Some(ip) = st.active_sessions.lock().ok().and_then(|m| m.get(&id).map(|s| s.ip)) {
+            return Some(ip);
+        }
+        st.external_sessions.lock().ok().and_then(|m| m.get(&id).copied())
     }
 
     /// Asks the phone behind `session_id` to send a complete picture.

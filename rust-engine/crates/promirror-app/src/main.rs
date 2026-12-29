@@ -9,6 +9,7 @@ pub static NvOptimusEnablement: u32 = 1;
 #[used]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+mod airplay_video;
 mod assets;
 mod bridge_client;
 mod config;
@@ -63,6 +64,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::assets::UiAssets;
+use crate::airplay_video::{decode_hex_16, AirPlayMirrorHost};
 use crate::bridge_client::{
     register_vcam_4slots_admin, run_wxusb_driver_installer, BridgeClient, BridgeEvent,
     BridgeOptions,
@@ -639,6 +641,7 @@ struct ProMirrorApp {
     bridge_backoff: RestartBackoff,
     /// The previous bridge process on its way out.
     bridge_closing: Option<JoinHandle<()>>,
+    airplay_video: Option<AirPlayMirrorHost>,
     native_usb: Option<NativeUsbHost>,
     native_airplay: Option<NativeAirPlayHost>,
 
@@ -697,6 +700,7 @@ impl ProMirrorApp {
             bridge_due: None,
             bridge_backoff: RestartBackoff::default(),
             bridge_closing: None,
+            airplay_video: None,
             native_usb: None,
             native_airplay: None,
             phones: BTreeMap::new(),
@@ -819,6 +823,23 @@ impl ProMirrorApp {
         let Some((airplay, usb)) = self.bridge_services() else { return };
         self.bridge_generation = self.bridge_generation % BRIDGE_GENERATIONS + 1;
         self.bridge_started = Instant::now();
+        let id_base = self.bridge_generation * BRIDGE_ID_RANGE;
+
+        // Host AirPlay mirroring video TCP (36000+) directly in 64-bit ProMirror.exe for Zero-SHM
+        // + 64-bit AES-NI decryption (unless PROMIRROR_BRIDGE_VIDEO=1 requests legacy bridge video).
+        let want_direct_video =
+            airplay && std::env::var("PROMIRROR_BRIDGE_VIDEO").as_deref() != Ok("1");
+        if want_direct_video {
+            if let Some(av) = self.airplay_video.as_ref() {
+                av.set_id_base(id_base);
+            } else if let Some(pool) = self.decode_pool.as_ref() {
+                match AirPlayMirrorHost::start(id_base, pool.direct_spawner(), self.proxy.clone()) {
+                    Ok(av) => self.airplay_video = Some(av),
+                    Err(e) => tracing::warn!(%e, "falling back to bridge-side AirPlay video"),
+                }
+            }
+        }
+
         let spawned = BridgeClient::spawn(
             &BridgeOptions {
                 session: &self.session,
@@ -826,7 +847,12 @@ impl ProMirrorApp {
                 quality: self.shared_config.airplay_resolution,
                 airplay,
                 usb,
-                id_base: self.bridge_generation * BRIDGE_ID_RANGE,
+                external_mirror_port: if want_direct_video {
+                    self.airplay_video.as_ref().map(|av| av.port())
+                } else {
+                    None
+                },
+                id_base,
             },
             self.proxy.clone(),
         );
@@ -867,6 +893,9 @@ impl ProMirrorApp {
     /// Ends the bridge without waiting for it. It gets a moment to say goodbye on the network.
     fn stop_bridge(&mut self) {
         self.bridge_due = None;
+        if let Some(av) = self.airplay_video.as_ref() {
+            av.disconnect(None);
+        }
         if let Some(bridge) = self.bridge.take() {
             self.bridge_closing = std::thread::Builder::new()
                 .name("pm-bridge-close".into())
@@ -1205,6 +1234,11 @@ impl ProMirrorApp {
         let mut pending = Vec::new();
         if let Some(bridge) = self.bridge.as_ref() {
             while let Ok(ev) = bridge.events.try_recv() {
+                pending.push(ev);
+            }
+        }
+        if let Some(av) = self.airplay_video.as_ref() {
+            while let Ok(ev) = av.events.try_recv() {
                 pending.push(ev);
             }
         }
@@ -1655,6 +1689,41 @@ impl ProMirrorApp {
                         self.pending_usb = Some(PendingUsbMeta { name, model, ipad });
                     }
                 }
+                BridgeEvent::MirrorKey {
+                    ip,
+                    key_hex,
+                    iv_hex,
+                    name,
+                    model,
+                    os_ver,
+                } => {
+                    if let (Some(av), Ok(ip_v4), Some(key), Some(iv)) = (
+                        self.airplay_video.as_ref(),
+                        ip.parse::<std::net::Ipv4Addr>(),
+                        decode_hex_16(&key_hex),
+                        decode_hex_16(&iv_hex),
+                    ) {
+                        av.on_mirror_key(ip_v4, key, iv, name, model, os_ver);
+                    }
+                }
+                BridgeEvent::MirrorStop { ip } => {
+                    if let (Some(av), Ok(ip_v4)) = (
+                        self.airplay_video.as_ref(),
+                        ip.parse::<std::net::Ipv4Addr>(),
+                    ) {
+                        av.on_mirror_stop(ip_v4);
+                    }
+                }
+                BridgeEvent::ExtSessionBind { id, ip } => {
+                    if let Some(bridge) = self.bridge.as_ref() {
+                        bridge.bind_ext_session(id, &ip);
+                    }
+                }
+                BridgeEvent::ExtSessionUnbind { id } => {
+                    if let Some(bridge) = self.bridge.as_ref() {
+                        bridge.unbind_ext_session(id);
+                    }
+                }
             }
         }
 
@@ -1787,7 +1856,12 @@ impl ProMirrorApp {
                             }
                         }
                         _ => match (session, self.bridge.as_ref()) {
-                            (Some(session), Some(bridge)) => bridge.disconnect_id(session),
+                            (Some(session), Some(bridge)) => {
+                                if let Some(av) = self.airplay_video.as_ref() {
+                                    av.disconnect(Some(session));
+                                }
+                                bridge.disconnect_id(session);
+                            }
                             _ => continue,
                         },
                     }
@@ -1864,6 +1938,9 @@ impl ProMirrorApp {
             } else if let (Some(native), Some(id)) = (self.native_airplay.as_ref(), aid) {
                 native.disconnect(id);
             } else if let (Some(b), Some(id)) = (self.bridge.as_ref(), aid) {
+                if let Some(av) = self.airplay_video.as_ref() {
+                    av.disconnect(Some(id));
+                }
                 b.disconnect_id(id);
             }
         }

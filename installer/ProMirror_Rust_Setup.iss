@@ -2,7 +2,7 @@
 ; Standalone offline installer (Direct3D11 + Dedicated Output Window + iOS AirPlay & USB + 4 Native-Aspect Virtual Cameras)
 
 #define MyAppName "ProMirror"
-#define MyAppVersion "2.5.1"
+#define MyAppVersion "2.5.2"
 #ifndef MyStageDir
   #define MyStageDir "..\dist\ProMirror-Rust-" + MyAppVersion
 #endif

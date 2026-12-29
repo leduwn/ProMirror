@@ -5,11 +5,11 @@
 
 use crate::latency::DelayTrend;
 
-const PEAK_SECONDS: usize = 12;
+const PEAK_SECONDS: usize = 6;
 /// Silence longer than this is a pause in playback, not a late packet.
 const PAUSE_MS: f64 = 150.0;
 const MARGIN_MS: f64 = 3.0;
-const MAX_JITTER_MS: f64 = 80.0;
+const MAX_JITTER_MS: f64 = 60.0;
 
 pub struct JitterTarget {
     trend: DelayTrend<2>,

@@ -237,6 +237,12 @@ impl MirrorVideoCipher {
         }
     }
 
+    pub fn from_raw_key_iv(stream_key: [u8; 16], stream_iv: [u8; 16]) -> Self {
+        Self {
+            cipher: Aes128Ctr::new(&stream_key.into(), &stream_iv.into()),
+        }
+    }
+
     pub fn decrypt_in_place(&mut self, payload: &mut [u8]) {
         self.cipher.apply_keystream(payload);
     }

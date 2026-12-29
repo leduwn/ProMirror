@@ -416,6 +416,8 @@ unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
 enum BridgeCmd {
     DisconnectAirplay(Option<u64>),
     RequestKeyframe(u64),
+    ExtSessionAdd(u64, std::net::Ipv4Addr),
+    ExtSessionDel(u64),
     SetQuality(i32),
     RestartAirplay(String),
     RestartUsb,
@@ -435,6 +437,7 @@ fn main() {
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
     );
     let mut port = 46666i32;
+    let mut external_mirror_port: Option<u16> = None;
     let mut host_pid: u32 = 0;
     let mut enable_airplay = true;
     let mut enable_usb = true;
@@ -461,6 +464,13 @@ fn main() {
             "--port" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<i32>().ok()) {
                     port = v;
+                }
+            }
+            "--external-mirror-port" => {
+                if let Some(v) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                    if v > 0 {
+                        external_mirror_port = Some(v);
+                    }
                 }
             }
             "--host-pid" => {
@@ -542,6 +552,19 @@ fn main() {
                     if let Ok(id) = id_s.trim().parse::<u64>() {
                         let _ = cmd_tx.send(BridgeCmd::RequestKeyframe(id));
                     }
+                } else if let Some(rest) = t.strip_prefix("ext_session_add:") {
+                    if let Some((id_s, ip_s)) = rest.split_once(':') {
+                        if let (Ok(id), Ok(ip)) = (
+                            id_s.trim().parse::<u64>(),
+                            ip_s.trim().parse::<std::net::Ipv4Addr>(),
+                        ) {
+                            let _ = cmd_tx.send(BridgeCmd::ExtSessionAdd(id, ip));
+                        }
+                    }
+                } else if let Some(id_s) = t.strip_prefix("ext_session_del:") {
+                    if let Ok(id) = id_s.trim().parse::<u64>() {
+                        let _ = cmd_tx.send(BridgeCmd::ExtSessionDel(id));
+                    }
                 } else if let Some(q) = t.strip_prefix("quality:") {
                     if let Ok(v) = q.trim().parse::<i32>() {
                         let _ = cmd_tx.send(BridgeCmd::SetQuality(v));
@@ -606,7 +629,8 @@ fn main() {
         let mut last_start_attempt = Instant::now();
         if enable_airplay {
             if use_direct {
-                direct_host = start_direct_host(&native_dir, &server_name, port, true);
+                direct_host =
+                    start_direct_host(&native_dir, &server_name, port, external_mirror_port, true);
                 airplay_started = direct_host.is_some();
             } else {
                 let airplay_w = to_wide_null(&native_dir.join("libairplay.dll").to_string_lossy());
@@ -715,7 +739,8 @@ fn main() {
                 host.maintain();
             } else if use_direct && last_start_attempt.elapsed() > Duration::from_secs(5) {
                 // Right after boot the Bonjour service or the network may not be up yet.
-                direct_host = start_direct_host(&native_dir, &server_name, port, false);
+                direct_host =
+                    start_direct_host(&native_dir, &server_name, port, external_mirror_port, false);
                 airplay_started = direct_host.is_some();
                 last_start_attempt = Instant::now();
             }
@@ -767,6 +792,12 @@ fn main() {
                             host.request_keyframe(id);
                         }
                     }
+                    BridgeCmd::ExtSessionAdd(id, ip) => {
+                        shairplay_host::register_external_session(id, ip);
+                    }
+                    BridgeCmd::ExtSessionDel(id) => {
+                        shairplay_host::unregister_external_session(id);
+                    }
                     BridgeCmd::SetQuality(q) => {
                         TARGET_PIXEL.store(q, Ordering::Relaxed);
                         net_hooks::set_target_quality(q);
@@ -798,7 +829,13 @@ fn main() {
                             if let Some(h) = direct_host.take() {
                                 h.shutdown();
                             }
-                            direct_host = start_direct_host(&native_dir, &server_name, port, true);
+                            direct_host = start_direct_host(
+                                &native_dir,
+                                &server_name,
+                                port,
+                                external_mirror_port,
+                                true,
+                            );
                             airplay_started = direct_host.is_some();
                             last_start_attempt = Instant::now();
                         } else {
@@ -868,6 +905,7 @@ fn start_direct_host(
     native_dir: &std::path::Path,
     server_name: &str,
     port: i32,
+    external_mirror_port: Option<u16>,
     report_failure: bool,
 ) -> Option<shairplay_host::DirectShairplayHost> {
     let result = shairplay_host::DirectShairplayHost::start(
@@ -875,6 +913,7 @@ fn start_direct_host(
         server_name,
         port.clamp(1024, 65000) as u16,
         &deterministic_guid_31(server_name),
+        external_mirror_port,
     );
     match &result {
         Ok(_) => emit_event(&format!(

@@ -21,8 +21,8 @@ const FALLBACK_SPACING: i64 = 6 * MS;
 /// A frame this old is skipped if a newer one is waiting.
 const STALE: i64 = 30 * MS;
 const CAPACITY: usize = 2;
-const CATCH_UP_MIN: i64 = 500 * MS;
-const CATCH_UP_MAX: i64 = 8_000 * MS;
+const CATCH_UP_MIN: i64 = 300 * MS;
+const CATCH_UP_MAX: i64 = 2_000 * MS;
 
 /// Display timing in the same nanosecond clock as `now`: any past vertical blank, and the period.
 #[derive(Clone, Copy, Debug, PartialEq)]

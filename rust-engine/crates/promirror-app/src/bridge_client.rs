@@ -77,6 +77,28 @@ pub enum BridgeEvent {
         model: String,
         name: String,
     },
+    /// Derived 16-byte FairPlay AES-128-CTR key/iv forwarded from bridge to 64-bit `AirPlayMirrorHost`.
+    MirrorKey {
+        ip: String,
+        key_hex: String,
+        iv_hex: String,
+        name: String,
+        model: String,
+        os_ver: String,
+    },
+    /// `/stop2` control close forwarded from bridge to 64-bit `AirPlayMirrorHost`.
+    MirrorStop {
+        ip: String,
+    },
+    /// Internal binding notification so `ProMirrorApp` registers `session_id -> ip` with bridge
+    /// for keyframe requests & audio focus.
+    ExtSessionBind {
+        id: u64,
+        ip: String,
+    },
+    ExtSessionUnbind {
+        id: u64,
+    },
 }
 
 /// What the bridge process is asked to do.
@@ -86,6 +108,9 @@ pub struct BridgeOptions<'a> {
     pub quality: i32,
     pub airplay: bool,
     pub usb: bool,
+    /// When set, 64-bit `ProMirror.exe` owns the AirPlay mirror video TCP listener on this port
+    /// (Zero-SHM video path) and the bridge only runs RTSP + FairPlay + RAOP audio.
+    pub external_mirror_port: Option<u16>,
     /// First stream and session id. Each process gets its own range, so that nothing left over
     /// from an earlier one is mistaken for its own.
     pub id_base: u32,
@@ -132,6 +157,9 @@ impl BridgeClient {
         }
         if !options.usb {
             cmd.arg("--no-usb");
+        }
+        if let Some(p) = options.external_mirror_port {
+            cmd.arg("--external-mirror-port").arg(p.to_string());
         }
 
         let mut child = cmd
@@ -205,6 +233,14 @@ impl BridgeClient {
     /// Asks the phone behind an AirPlay session for a keyframe.
     pub fn request_keyframe(&self, session: u64) {
         self.send_cmd(&format!("keyframe:{session}"));
+    }
+
+    pub fn bind_ext_session(&self, session: u64, ip: &str) {
+        self.send_cmd(&format!("ext_session_add:{session}:{ip}"));
+    }
+
+    pub fn unbind_ext_session(&self, session: u64) {
+        self.send_cmd(&format!("ext_session_del:{session}"));
     }
 
     pub fn set_quality(&self, quality: i32) {
@@ -529,6 +565,17 @@ fn parse_event_line(line: &str) -> Option<BridgeEvent> {
             ipad: json_i64(line, "ipad").unwrap_or(0) as i32,
             model: json_str(line, "model").unwrap_or_default(),
             name: json_str(line, "name").unwrap_or_default(),
+        }),
+        "mirror_key" => Some(BridgeEvent::MirrorKey {
+            ip: json_str(line, "ip").unwrap_or_default(),
+            key_hex: json_str(line, "key").unwrap_or_default(),
+            iv_hex: json_str(line, "iv").unwrap_or_default(),
+            name: json_str(line, "name").unwrap_or_default(),
+            model: json_str(line, "model").unwrap_or_default(),
+            os_ver: json_str(line, "os").unwrap_or_default(),
+        }),
+        "mirror_stop" => Some(BridgeEvent::MirrorStop {
+            ip: json_str(line, "ip").unwrap_or_default(),
         }),
         _ => None,
     }
