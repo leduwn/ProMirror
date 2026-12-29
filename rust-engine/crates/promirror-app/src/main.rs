@@ -1539,25 +1539,13 @@ impl ProMirrorApp {
                                 }
                             }
                         }
-                        27 => {
+                        27 | 28 => {
                             if let Some(primary) = self.slots.first_mut() {
                                 primary.state.usb_state_code = code;
                                 if !primary.state.mirroring {
                                     primary.state.page = ScreenPage::UsbGuide;
                                     primary.state.usb_stage = UsbGuideStage::ConnectFailed(
-                                        "iPhone đã nhận kết nối nhưng chưa mở luồng chiếu USB (Chế độ nhà phát triển đang TẮT). Trên iPhone vào Cài đặt → Quyền riêng tư & Bảo mật → bật Chế độ nhà phát triển (Developer Mode), khởi động lại iPhone rồi cắm lại cáp."
-                                            .into(),
-                                    );
-                                }
-                            }
-                        }
-                        28 => {
-                            if let Some(primary) = self.slots.first_mut() {
-                                primary.state.usb_state_code = code;
-                                if !primary.state.mirroring {
-                                    primary.state.page = ScreenPage::UsbGuide;
-                                    primary.state.usb_stage = UsbGuideStage::ConnectFailed(
-                                        "iPhone chưa phản hồi luồng hình ảnh USB. Hãy giữ màn hình sáng, rút cáp cắm lại hoặc bấm Thử kết nối lại USB."
+                                        "iPhone đã nhận cáp USB nhưng dịch vụ chiếu màn hình trên iPhone đang tạm treo. Hãy mở khóa màn hình, rút cáp cắm lại (nếu vẫn không lên, khởi động lại iPhone là nhận ngay — không cần bật Chế độ nhà phát triển)."
                                             .into(),
                                     );
                                 }
