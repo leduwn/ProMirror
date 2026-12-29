@@ -3,6 +3,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, OsString};
 use std::net::Ipv4Addr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{PCSTR, PCWSTR};
@@ -40,7 +41,8 @@ use windows::Win32::System::Threading::{
 
 use crate::iat_hook::{
     patch_iat_if_matches, RVA_IAT_ACCEPT, RVA_IAT_GETHOSTBYNAME, RVA_IAT_LOAD_LIBRARY_EX_W,
-    RVA_IAT_SEND_ARP, RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_ACCEPT, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
+    RVA_IAT_SEND, RVA_IAT_SEND_ARP, RVA_IAT_SETSOCKOPT, RVA_SHAIRPLAY_IAT_ACCEPT,
+    RVA_SHAIRPLAY_IAT_SEND, RVA_SHAIRPLAY_IAT_SETSOCKOPT,
 };
 
 const AIRPLAY_SO_RCVBUF_BYTES: i32 = 4 * 1024 * 1024; // 4 MiB for jitter-free 2K 60fps AirPlay bursts
@@ -61,6 +63,7 @@ type FnGethostbyname = unsafe extern "system" fn(*const c_char) -> *mut Hostent;
 type FnSendArp = unsafe extern "system" fn(u32, u32, *mut u8, *mut u32) -> u32;
 type FnSetsockopt = unsafe extern "system" fn(SOCKET, c_int, c_int, *const u8, c_int) -> c_int;
 type FnAccept = unsafe extern "system" fn(SOCKET, *mut SOCKADDR, *mut c_int) -> SOCKET;
+type FnSend = unsafe extern "system" fn(SOCKET, *const u8, c_int, c_int) -> c_int;
 
 #[repr(C)]
 struct Hostent {
@@ -77,6 +80,23 @@ static ORIG_GETHOSTBYNAME: OnceLock<FnGethostbyname> = OnceLock::new();
 static ORIG_SEND_ARP: OnceLock<FnSendArp> = OnceLock::new();
 static ORIG_SETSOCKOPT: OnceLock<FnSetsockopt> = OnceLock::new();
 static ORIG_ACCEPT: OnceLock<FnAccept> = OnceLock::new();
+static ORIG_SEND: OnceLock<FnSend> = OnceLock::new();
+
+/// Target square virtual display size (`W x H`) advertised in AirPlay `GET /info`.
+/// Using a square box (`2560x2560`, `1920x1920`, `1280x1280`) gives iOS full native sharpness
+/// in BOTH portrait AND landscape at 60 FPS (fixing `libshairplay-1.dll`'s cramped 648x1400 portrait).
+static TARGET_DISPLAY_W: AtomicU16 = AtomicU16::new(2560);
+static TARGET_DISPLAY_H: AtomicU16 = AtomicU16::new(2560);
+
+pub fn set_target_quality(quality: i32) {
+    let (w, h) = match quality {
+        0 => (1280u16, 1280u16), // 720P @ 60 FPS (landscape 1280x592, portrait 592x1280)
+        1 => (1920u16, 1920u16), // 1080P @ 60 FPS (landscape 1920x888, portrait 888x1920)
+        _ => (2560u16, 2560u16), // 2K @ 60 FPS (landscape 2560x1184, portrait 1184x2560)
+    };
+    TARGET_DISPLAY_W.store(w, Ordering::Relaxed);
+    TARGET_DISPLAY_H.store(h, Ordering::Relaxed);
+}
 
 pub fn preserve_timer_and_boost_priority() {
     unsafe {
@@ -200,6 +220,30 @@ pub unsafe fn install_network_hooks(
                     p as *const c_void,
                     hooked_accept as *const c_void,
                     "libshairplay!accept",
+                ) {
+                    applied += 1;
+                }
+            }
+        }
+        if let Some(p) = GetProcAddress(ws2, PCSTR(b"send\0".as_ptr())) {
+            let f: FnSend = std::mem::transmute(p);
+            let _ = ORIG_SEND.set(f);
+            if patch_iat_if_matches(
+                h_airplay,
+                RVA_IAT_SEND,
+                p as *const c_void,
+                hooked_send as *const c_void,
+                "libairplay!send",
+            ) {
+                applied += 1;
+            }
+            if let Some(h_sh) = h_shairplay {
+                if patch_iat_if_matches(
+                    h_sh,
+                    RVA_SHAIRPLAY_IAT_SEND,
+                    p as *const c_void,
+                    hooked_send as *const c_void,
+                    "libshairplay!send",
                 ) {
                     applied += 1;
                 }
@@ -464,6 +508,42 @@ unsafe extern "system" fn hooked_accept(
         tune_airplay_socket(client, true);
     }
     client
+}
+
+/// Exact 19-byte signature inside `libshairplay-1.dll`'s 2K/90fps `GET /info` bplist00:
+/// `Vheight\x11\x05\x78` (1400) followed immediately by `Uwidth\x11\x0a\x00` (2560).
+/// Both `height`/`heightPixels` and `width`/`widthPixels` reference these single deduplicated
+/// 2-byte big-endian integers, so patching those 4 bytes in-place keeps byte length & Content-Length
+/// 100% identical while giving crisp square 720P/1080P/2K @ 60 FPS in both portrait & landscape!
+const BPLIST_DISPLAY_SIG: &[u8; 19] = b"Vheight\x11\x05\x78Uwidth\x11\x0a\x00";
+
+unsafe extern "system" fn hooked_send(
+    s: SOCKET,
+    buf: *const u8,
+    len: c_int,
+    flags: c_int,
+) -> c_int {
+    let orig = match ORIG_SEND.get() {
+        Some(f) => *f,
+        None => return -1,
+    };
+    if !buf.is_null() && len >= 600 && len <= 4096 {
+        let slice = std::slice::from_raw_parts(buf, len as usize);
+        if let Some(pos) = slice
+            .windows(BPLIST_DISPLAY_SIG.len())
+            .position(|w| w == BPLIST_DISPLAY_SIG)
+        {
+            let tw = TARGET_DISPLAY_W.load(Ordering::Relaxed);
+            let th = TARGET_DISPLAY_H.load(Ordering::Relaxed);
+            let mut patched = slice.to_vec();
+            patched[pos + 8] = (th >> 8) as u8;
+            patched[pos + 9] = (th & 0xFF) as u8;
+            patched[pos + 17] = (tw >> 8) as u8;
+            patched[pos + 18] = (tw & 0xFF) as u8;
+            return orig(s, patched.as_ptr(), len, flags);
+        }
+    }
+    orig(s, buf, len, flags)
 }
 
 unsafe extern "system" fn hooked_setsockopt(

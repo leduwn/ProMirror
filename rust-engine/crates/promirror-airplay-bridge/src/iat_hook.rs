@@ -10,9 +10,11 @@ use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE
 pub const RVA_IAT_SEND_ARP: usize = 0x0B2040;
 pub const RVA_IAT_LOAD_LIBRARY_EX_W: usize = 0x0B2070;
 pub const RVA_IAT_SETSOCKOPT: usize = 0x0B22A4;
+pub const RVA_IAT_SEND: usize = 0x0B22B4;
 pub const RVA_IAT_ACCEPT: usize = 0x0B22D8;
 pub const RVA_IAT_GETHOSTBYNAME: usize = 0x0B22F4;
 pub const RVA_SHAIRPLAY_IAT_SETSOCKOPT: usize = 0x03218C;
+pub const RVA_SHAIRPLAY_IAT_SEND: usize = 0x0321A0;
 pub const RVA_SHAIRPLAY_IAT_ACCEPT: usize = 0x0321B4;
 
 pub const RVA_IAT_WX_SOUND_CREATE: usize = 0x0B2324;

@@ -2242,8 +2242,38 @@ impl ProMirrorApp {
             }
         }
         if let Some(q) = actions.quality_changed {
+            let label = match q {
+                0 => "720P (60 FPS)",
+                1 => "1080P (60 FPS)",
+                _ => "2K (60 FPS)",
+            };
             if let Some(b) = self.bridge.as_ref() {
                 b.set_quality(q);
+            } else if self.native_airplay.is_some() {
+                // Restart Pure-Rust AirPlay with the new DisplayProfile
+                self.native_airplay = None;
+                if self.shared_config.airplay_enabled {
+                    if let Some(pool) = self.decode_pool.as_ref() {
+                        let prefer_pure_mdns =
+                            std::env::var("PROMIRROR_PURE_MDNS").as_deref() == Ok("1");
+                        self.native_airplay = Some(NativeAirPlayHost::start(
+                            self.shared_config.airplay_name.clone(),
+                            q,
+                            prefer_pure_mdns,
+                            pool.direct_spawner(),
+                            self.audio_ctrl.clone(),
+                            self.proxy.clone(),
+                        ));
+                    }
+                }
+            }
+            if let Some(slot) = self.slots.first_mut() {
+                let msg = if slot.state.mirroring && !slot.state.via_usb {
+                    format!("Đã đổi AirPlay sang {label} — tắt/bật lại Phản chiếu để áp dụng")
+                } else {
+                    format!("Đã đặt độ phân giải AirPlay: {label}")
+                };
+                slot.state.set_toast(msg);
             }
         }
         if actions.airplay_restart_requested {

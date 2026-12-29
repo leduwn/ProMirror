@@ -19,20 +19,33 @@ pub struct DisplayProfile {
 }
 
 impl DisplayProfile {
-    pub fn hd_1080p_60() -> Self {
+    /// Square 720P @ 60 FPS box (landscape 1280x592, portrait 592x1280).
+    pub fn hd_720p_60() -> Self {
         Self {
-            width_pixels: 1920,
-            height_pixels: 1080,
+            width_pixels: 1280,
+            height_pixels: 1280,
             max_fps: 60,
             overscanned: false,
             rotation: true,
         }
     }
 
+    /// Square 1080P @ 60 FPS box (landscape 1920x888, portrait 888x1920).
+    pub fn hd_1080p_60() -> Self {
+        Self {
+            width_pixels: 1920,
+            height_pixels: 1920,
+            max_fps: 60,
+            overscanned: false,
+            rotation: true,
+        }
+    }
+
+    /// Square 2K @ 60 FPS box (landscape 2560x1184, portrait 1184x2560).
     pub fn qhd_2k_60() -> Self {
         Self {
             width_pixels: 2560,
-            height_pixels: 1440,
+            height_pixels: 2560,
             max_fps: 60,
             overscanned: false,
             rotation: true,
@@ -42,7 +55,7 @@ impl DisplayProfile {
     pub fn uhd_4k_60() -> Self {
         Self {
             width_pixels: 3840,
-            height_pixels: 2160,
+            height_pixels: 3840,
             max_fps: 60,
             overscanned: false,
             rotation: true,

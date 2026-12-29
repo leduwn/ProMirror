@@ -218,13 +218,11 @@ unsafe extern "C" fn on_airplay_connect_info(css: *mut ConnectStatusStruct, id: 
 }
 
 unsafe extern "C" fn on_airplay_window_pixel() -> WindowPixel {
-    match TARGET_PIXEL.load(Ordering::Relaxed) {
-        0 => WindowPixel::Type720p,
-        1 => WindowPixel::Type1080p,
-        2 => WindowPixel::TypeIphone6,
-        3 => WindowPixel::TypeIphone6Plus,
-        _ => WindowPixel::Type2k,
-    }
+    // Always select Type2k so libshairplay-1.dll uses its 60/90 FPS high-framerate bplist
+    // template; `net_hooks::hooked_send` patches the exact square resolution (720P/1080P/2K)
+    // in-place so ALL quality levels run at full 60 FPS in both portrait and landscape!
+    let _ = TARGET_PIXEL.load(Ordering::Relaxed);
+    WindowPixel::Type2k
 }
 
 unsafe extern "C" fn on_airplay_need_convert() -> i32 {
@@ -403,6 +401,7 @@ fn main() {
                         _ => WindowPixel::Type2k,
                     };
                     TARGET_PIXEL.store(px as i32, Ordering::Relaxed);
+                    net_hooks::set_target_quality(px as i32);
                 }
             }
             "--no-airplay" => enable_airplay = false,
@@ -644,6 +643,7 @@ fn main() {
                     }
                     BridgeCmd::SetQuality(q) => {
                         TARGET_PIXEL.store(q, Ordering::Relaxed);
+                        net_hooks::set_target_quality(q);
                     }
                     BridgeCmd::CheckUsbDriver => {
                         let drv_ok = AUS_DRIVER_FN.get().map(|f| f() == 1).unwrap_or(false);

@@ -554,7 +554,7 @@ fn info_advertises_2k_60fps_displays_and_mdns_packet_encodes_all_9_records() {
     let mut cli = TcpStream::connect(server.local_addr()).unwrap();
     cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 
-    // 1. Full GET /info contains displays[0] = 2560x1440 @ 60 FPS
+    // 1. Full GET /info contains displays[0] = 2560x2560 (square 2K @ 60 FPS for portrait+landscape)
     let (st, info_raw) = send_rtsp(&mut cli, "GET", "/info", 1, None, &[]);
     assert_eq!(st, 200);
     let info_val = Value::from_reader(Cursor::new(&info_raw)).unwrap();
@@ -562,7 +562,7 @@ fn info_advertises_2k_60fps_displays_and_mdns_packet_encodes_all_9_records() {
         .as_dictionary()
         .unwrap();
     assert_eq!(disp0["widthPixels"].as_unsigned_integer(), Some(2560));
-    assert_eq!(disp0["heightPixels"].as_unsigned_integer(), Some(1440));
+    assert_eq!(disp0["heightPixels"].as_unsigned_integer(), Some(2560));
     assert_eq!(disp0["maxFPS"].as_unsigned_integer(), Some(60));
     assert_eq!(disp0["rotation"].as_boolean(), Some(true));
 
