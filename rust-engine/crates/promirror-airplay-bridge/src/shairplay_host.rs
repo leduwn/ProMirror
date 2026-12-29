@@ -15,8 +15,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::windows::io::AsRawSocket;
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 
 use aes::Aes128;
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use promirror_core::mdns::{
+    build_announcement, classify_query, encode_txt_records, MdnsServiceSpec, MDNS_MULTICAST_V4,
+    MDNS_PORT,
+};
 use promirror_core::placement::{control_closed, EndReason};
 use promirror_core::recovery::force_keyframe_request;
 use promirror_ipc::protocol::{PKT_FLAG_DISCONTINUITY, PKT_FLAG_KEYFRAME};
@@ -33,7 +37,10 @@ use promirror_ipc::sps::{avcc_extradata_to_annexb, avcc_packet_to_annexb};
 use rand_core::{OsRng, RngCore};
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::Networking::WinSock::SOCKET;
+use windows::Win32::Networking::WinSock::{
+    bind, setsockopt, socket, AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_UDP,
+    IP_MULTICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKET, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA, LoadLibraryW};
 
 use crate::{emit_event, emit_stream_close, json_escape, media_hooks, net_hooks};
@@ -781,68 +788,74 @@ type FnDnsServiceRegister = unsafe extern "system" fn(
     context: *mut c_void,
 ) -> i32;
 type FnDnsServiceRefDeallocate = unsafe extern "system" fn(sd_ref: DnsServiceRef);
+type FnDnsServiceRefSockFd = unsafe extern "system" fn(sd_ref: DnsServiceRef) -> c_int;
 
 struct BonjourReg {
     module: HMODULE,
     dealloc: FnDnsServiceRefDeallocate,
+    sock_fd: Option<FnDnsServiceRefSockFd>,
     airplay_ref: DnsServiceRef,
     raop_ref: DnsServiceRef,
 }
 
 unsafe impl Send for BonjourReg {}
 
-fn encode_txt(entries: &[String]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
-    for e in entries {
-        let b = e.as_bytes();
-        if !b.is_empty() && b.len() <= 255 {
-            out.push(b.len() as u8);
-            out.extend_from_slice(b);
-        }
+fn build_service_spec(
+    server_name: &str,
+    mac_colon: &str,
+    raop_prefix: &str,
+    port: u16,
+) -> MdnsServiceSpec {
+    let airplay_txt = encode_txt_records(&[
+        format!("deviceid={mac_colon}"),
+        "features=0x5A7FFFF7,0x1E".to_string(),
+        "flags=0x44".to_string(),
+        "model=AppleTV3,2C".to_string(),
+        format!("pk={SHAIRPLAY_ED25519_PK_HEX}"),
+        format!("pi={SHAIRPLAY_PI_UUID}"),
+        "srcvers=220.68".to_string(),
+        "vv=2".to_string(),
+    ]);
+    let raop_txt = encode_txt_records(&[
+        "ch=2".to_string(),
+        "cn=0,1,2,3".to_string(),
+        "da=true".to_string(),
+        "et=0,3,5".to_string(),
+        "ft=0x5A7FFFF7,0x1E".to_string(),
+        "md=0,1,2".to_string(),
+        "pw=false".to_string(),
+        "sv=false".to_string(),
+        "sr=44100".to_string(),
+        "ss=16".to_string(),
+        "tp=UDP".to_string(),
+        "vs=220.68".to_string(),
+        "vv=2".to_string(),
+        "vn=65537".to_string(),
+        "am=AppleTV3,2C".to_string(),
+        "sf=0x44".to_string(),
+        format!("pk={SHAIRPLAY_ED25519_PK_HEX}"),
+    ]);
+    let mac_hex: String = mac_colon
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    MdnsServiceSpec {
+        service_name: server_name.to_string(),
+        raop_instance: format!("{raop_prefix}@{server_name}"),
+        host_label: format!("promirror-{mac_hex}"),
+        airplay_port: port,
+        raop_port: port,
+        airplay_txt,
+        raop_txt,
     }
-    out
 }
 
 impl BonjourReg {
-    fn register(
-        server_name: &str,
-        mac_colon: &str,
-        raop_prefix: &str,
-        port: u16,
-    ) -> Result<Self, String> {
-        let airplay_txt = encode_txt(&[
-            format!("deviceid={mac_colon}"),
-            "features=0x5A7FFFF7,0x1E".to_string(),
-            "flags=0x44".to_string(),
-            "model=AppleTV3,2C".to_string(),
-            format!("pk={SHAIRPLAY_ED25519_PK_HEX}"),
-            format!("pi={SHAIRPLAY_PI_UUID}"),
-            "srcvers=220.68".to_string(),
-            "vv=2".to_string(),
-        ]);
-        let raop_txt = encode_txt(&[
-            "ch=2".to_string(),
-            "cn=0,1,2,3".to_string(),
-            "da=true".to_string(),
-            "et=0,3,5".to_string(),
-            "ft=0x5A7FFFF7,0x1E".to_string(),
-            "md=0,1,2".to_string(),
-            "pw=false".to_string(),
-            "sv=false".to_string(),
-            "sr=44100".to_string(),
-            "ss=16".to_string(),
-            "tp=UDP".to_string(),
-            "vs=220.68".to_string(),
-            "vv=2".to_string(),
-            "vn=65537".to_string(),
-            "am=AppleTV3,2C".to_string(),
-            "sf=0x44".to_string(),
-            format!("pk={SHAIRPLAY_ED25519_PK_HEX}"),
-        ]);
-
-        let name_c = CString::new(server_name).map_err(|_| "invalid server_name")?;
+    fn register(spec: &MdnsServiceSpec) -> Result<Self, String> {
+        let name_c = CString::new(spec.service_name.as_str()).map_err(|_| "invalid server_name")?;
         let raop_name_c =
-            CString::new(format!("{raop_prefix}@{server_name}")).map_err(|_| "invalid raop name")?;
+            CString::new(spec.raop_instance.as_str()).map_err(|_| "invalid raop name")?;
         let t_airplay = CString::new("_airplay._tcp").unwrap();
         let t_raop = CString::new("_raop._tcp").unwrap();
 
@@ -851,12 +864,15 @@ impl BonjourReg {
                 .map_err(|e| format!("LoadLibraryA(dnssd.dll) failed: {e}"))?;
             let reg_p = GetProcAddress(module, PCSTR(b"DNSServiceRegister\0".as_ptr()));
             let dealloc_p = GetProcAddress(module, PCSTR(b"DNSServiceRefDeallocate\0".as_ptr()));
+            let sockfd_p = GetProcAddress(module, PCSTR(b"DNSServiceRefSockFD\0".as_ptr()));
             let (Some(reg_fn), Some(dealloc_fn)) = (reg_p, dealloc_p) else {
                 let _ = FreeLibrary(module);
                 return Err("dnssd.dll missing DNSServiceRegister/Deallocate".into());
             };
             let register: FnDnsServiceRegister = std::mem::transmute(reg_fn);
             let dealloc: FnDnsServiceRefDeallocate = std::mem::transmute(dealloc_fn);
+            let sock_fd: Option<FnDnsServiceRefSockFd> =
+                sockfd_p.map(|p| std::mem::transmute(p));
 
             let mut airplay_ref: DnsServiceRef = std::ptr::null_mut();
             let e1 = register(
@@ -867,9 +883,9 @@ impl BonjourReg {
                 t_airplay.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                port.to_be(),
-                airplay_txt.len() as u16,
-                airplay_txt.as_ptr() as *const c_void,
+                spec.airplay_port.to_be(),
+                spec.airplay_txt.len() as u16,
+                spec.airplay_txt.as_ptr() as *const c_void,
                 std::ptr::null(),
                 std::ptr::null_mut(),
             );
@@ -890,9 +906,9 @@ impl BonjourReg {
                 t_raop.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                port.to_be(),
-                raop_txt.len() as u16,
-                raop_txt.as_ptr() as *const c_void,
+                spec.raop_port.to_be(),
+                spec.raop_txt.len() as u16,
+                spec.raop_txt.as_ptr() as *const c_void,
                 std::ptr::null(),
                 std::ptr::null_mut(),
             );
@@ -905,13 +921,49 @@ impl BonjourReg {
                 return Err(format!("DNSServiceRegister(_raop._tcp) failed: {e2}"));
             }
 
-            tracing::info!(server_name, mac_colon, port, "Bonjour _airplay._tcp & _raop._tcp registered");
+            tracing::info!(
+                server_name = %spec.service_name,
+                port = spec.raop_port,
+                backend = "Apple Bonjour (dnssd.dll)",
+                "AirPlay _airplay._tcp & _raop._tcp registered"
+            );
             Ok(Self {
                 module,
                 dealloc,
+                sock_fd,
                 airplay_ref,
                 raop_ref,
             })
+        }
+    }
+
+    /// Checks whether the underlying `mDNSResponder` IPC socket is still open.
+    /// Returns `false` immediately if `Bonjour Service` was stopped or restarted.
+    fn is_alive(&self) -> bool {
+        let Some(get_fd) = self.sock_fd else {
+            return true;
+        };
+        unsafe {
+            let fd = get_fd(self.airplay_ref);
+            if fd <= 0 {
+                return false;
+            }
+            use windows::Win32::Networking::WinSock::{
+                ioctlsocket, recv, FIONREAD, MSG_PEEK, SOCKET_ERROR,
+            };
+            let sock = SOCKET(fd as usize);
+            let mut avail: u32 = 0;
+            if ioctlsocket(sock, FIONREAD, &mut avail) == SOCKET_ERROR {
+                return false;
+            }
+            if avail > 0 {
+                let mut probe = [0u8; 1];
+                let n = recv(sock, &mut probe, MSG_PEEK);
+                if n <= 0 {
+                    return false;
+                }
+            }
+            true
         }
     }
 }
@@ -928,6 +980,259 @@ impl Drop for BonjourReg {
                 self.airplay_ref = std::ptr::null_mut();
             }
             let _ = FreeLibrary(self.module);
+        }
+    }
+}
+
+// --- Pure-Rust Multi-NIC RFC 6762 / RFC 6763 mDNS Responder (Zero-Bonjour Fallback!) ---
+
+struct MdnsNicLink {
+    ip: Ipv4Addr,
+    sock: UdpSocket,
+    announce_pkt: Vec<u8>,
+    goodbye_pkt: Vec<u8>,
+    burst_left: u8,
+    last_announce: Option<Instant>,
+}
+
+impl MdnsNicLink {
+    fn open(ip: Ipv4Addr, spec: &MdnsServiceSpec) -> std::io::Result<Self> {
+        let _wsa = UdpSocket::bind("0.0.0.0:0")?;
+        let udp = unsafe {
+            let raw = socket(AF_INET.0 as i32, SOCK_DGRAM, IPPROTO_UDP.0)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let one: i32 = 1;
+            let _ = setsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                Some(std::slice::from_raw_parts(
+                    (&one as *const i32).cast::<u8>(),
+                    std::mem::size_of::<i32>(),
+                )),
+            );
+            net_hooks::disable_udp_connreset(raw);
+            let addr = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: MDNS_PORT.to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 { S_addr: 0 },
+                },
+                sin_zero: [0; 8],
+            };
+            let rc = bind(
+                raw,
+                (&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                std::mem::size_of::<SOCKADDR_IN>() as i32,
+            );
+            let udp = UdpSocket::from_raw_socket(raw.0 as _);
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let iface = IN_ADDR {
+                S_un: IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes(ip.octets()),
+                },
+            };
+            let _ = setsockopt(
+                raw,
+                IPPROTO_IP.0,
+                IP_MULTICAST_IF,
+                Some(std::slice::from_raw_parts(
+                    (&iface as *const IN_ADDR).cast::<u8>(),
+                    std::mem::size_of::<IN_ADDR>(),
+                )),
+            );
+            let _ = udp.join_multicast_v4(&MDNS_MULTICAST_V4, &ip);
+            let _ = udp.set_multicast_ttl_v4(255);
+            let _ = udp.set_multicast_loop_v4(false);
+            let _ = udp.set_nonblocking(true);
+            udp
+        };
+        Ok(Self {
+            ip,
+            sock: udp,
+            announce_pkt: build_announcement(spec, ip, false),
+            goodbye_pkt: build_announcement(spec, ip, true),
+            burst_left: 3,
+            last_announce: None,
+        })
+    }
+
+    fn send_multicast(&self, pkt: &[u8]) {
+        let _ = self
+            .sock
+            .send_to(pkt, SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
+    }
+
+    fn send_goodbye(&self) {
+        self.send_multicast(&self.goodbye_pkt);
+    }
+
+    fn announce_if_due(&mut self) {
+        let interval = Duration::from_millis(if self.burst_left > 0 { 600 } else { 30_000 });
+        if self.last_announce.is_none_or(|t| t.elapsed() >= interval) {
+            self.send_multicast(&self.announce_pkt);
+            self.last_announce = Some(Instant::now());
+            self.burst_left = self.burst_left.saturating_sub(1);
+        }
+    }
+}
+
+struct PureRustMultiNicMdns {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PureRustMultiNicMdns {
+    fn start(spec: MdnsServiceSpec) -> Result<Self, String> {
+        let initial_ips = net_hooks::all_advertise_ipv4s();
+        let mut initial_links = Vec::new();
+        for ip in &initial_ips {
+            if let Ok(link) = MdnsNicLink::open(*ip, &spec) {
+                initial_links.push(link);
+            }
+        }
+        if initial_links.is_empty() && !initial_ips.is_empty() {
+            return Err("failed to bind Pure-Rust mDNS UDP 5353 on any active interface".into());
+        }
+        let advertised: Vec<Ipv4Addr> = initial_links.iter().map(|l| l.ip).collect();
+        tracing::info!(
+            server_name = %spec.service_name,
+            port = spec.raop_port,
+            ips = ?advertised,
+            backend = "Pure-Rust Multi-NIC mDNS (RFC 6762)",
+            "AirPlay _airplay._tcp & _raop._tcp registered without Bonjour Service"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let worker = thread::Builder::new()
+            .name("pm-mdns-fallback".into())
+            .spawn(move || {
+                let mut links = initial_links;
+                let mut rx = [0u8; 2048];
+                let mut last_nic_scan = Instant::now();
+
+                while !stop_bg.load(Ordering::Acquire) {
+                    if last_nic_scan.elapsed() >= Duration::from_secs(2) {
+                        last_nic_scan = Instant::now();
+                        let cur_ips = net_hooks::all_advertise_ipv4s();
+                        // Drop vanished NICs cleanly with RFC 6762 goodbye
+                        links.retain(|l| {
+                            if cur_ips.contains(&l.ip) {
+                                true
+                            } else {
+                                l.send_goodbye();
+                                false
+                            }
+                        });
+                        // Attach any newly connected Wi-Fi / Ethernet / Hotspot NIC
+                        for ip in cur_ips {
+                            if !links.iter().any(|l| l.ip == ip) {
+                                if let Ok(link) = MdnsNicLink::open(ip, &spec) {
+                                    tracing::info!(%ip, "Pure-Rust mDNS attached new interface");
+                                    links.push(link);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut any_rx = false;
+                    for link in &mut links {
+                        link.announce_if_due();
+                        for _ in 0..8 {
+                            match link.sock.recv_from(&mut rx) {
+                                Ok((n, src)) => {
+                                    any_rx = true;
+                                    let reply = classify_query(&rx[..n], &spec.host_label, src.port());
+                                    if reply.unicast {
+                                        let _ = link.sock.send_to(&link.announce_pkt, src);
+                                    }
+                                    if reply.multicast {
+                                        link.send_multicast(&link.announce_pkt);
+                                    }
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    if !any_rx {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+
+                // Send 2x RFC 6762 TTL=0 goodbye bursts so iOS Control Center evicts immediately.
+                for l in &links {
+                    l.send_goodbye();
+                }
+                thread::sleep(Duration::from_millis(60));
+                for l in &links {
+                    l.send_goodbye();
+                }
+            })
+            .ok();
+
+        Ok(Self { stop, worker })
+    }
+}
+
+impl Drop for PureRustMultiNicMdns {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Unified Dual-Engine AirPlay Discovery:
+/// 1. Prefers official Apple Bonjour (`dnssd.dll` + `Bonjour Service`) whenever installed & running.
+/// 2. Automatically falls back to [`PureRustMultiNicMdns`] (RFC 6762/6763 across all active LAN,
+///    Wi-Fi & Mobile Hotspot NICs with `QU` unicast + `QM` multicast responses) when Bonjour is
+///    missing, stopped, or disabled (e.g., Portable ZIP on a fresh Windows PC).
+enum AirPlayDiscovery {
+    Bonjour(BonjourReg),
+    PureRustMdns(PureRustMultiNicMdns),
+}
+
+impl AirPlayDiscovery {
+    fn register_auto(
+        server_name: &str,
+        mac_colon: &str,
+        raop_prefix: &str,
+        port: u16,
+    ) -> Result<Self, String> {
+        let spec = build_service_spec(server_name, mac_colon, raop_prefix, port);
+        let force_mdns = std::env::var("PROMIRROR_FORCE_MDNS").as_deref() == Ok("1");
+        if force_mdns {
+            return PureRustMultiNicMdns::start(spec).map(Self::PureRustMdns);
+        }
+        match BonjourReg::register(&spec) {
+            Ok(b) => Ok(Self::Bonjour(b)),
+            Err(bonjour_err) => {
+                tracing::warn!(
+                    error = %bonjour_err,
+                    "Apple Bonjour Service unavailable; activating Pure-Rust Multi-NIC mDNS responder"
+                );
+                PureRustMultiNicMdns::start(spec)
+                    .map(Self::PureRustMdns)
+                    .map_err(|mdns_err| {
+                        format!("Bonjour failed ({bonjour_err}) & Pure-Rust mDNS failed ({mdns_err})")
+                    })
+            }
+        }
+    }
+
+    fn is_bonjour(&self) -> bool {
+        matches!(self, Self::Bonjour(_))
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Bonjour(b) => b.is_alive(),
+            Self::PureRustMdns(m) => m.worker.as_ref().is_some_and(|h| !h.is_finished()),
         }
     }
 }
@@ -1262,7 +1567,7 @@ pub struct DirectShairplayHost {
     raop: *mut c_void,
     fn_raop_stop: FnRaopStop,
     fn_raop_destroy: FnRaopDestroy,
-    bonjour: Option<BonjourReg>,
+    bonjour: Option<AirPlayDiscovery>,
     advertising: Advertising,
     stop_flag: Arc<AtomicBool>,
     mirror_thread: Option<JoinHandle<()>>,
@@ -1481,11 +1786,17 @@ impl DirectShairplayHost {
             return Err(format!("raop_start failed around port {start_port}"));
         }
 
-        // 3. Register deterministic Bonjour `_airplay._tcp` & `_raop._tcp`
-        let bonjour = match BonjourReg::register(server_name, &mac_colon, raop_prefix, raop_port) {
+        // 3. Register AirPlay `_airplay._tcp` & `_raop._tcp` (Apple Bonjour preferred, automatic
+        //    Pure-Rust Multi-NIC RFC 6762 mDNS fallback if Bonjour Service is absent or stopped!)
+        let bonjour = match AirPlayDiscovery::register_auto(
+            server_name,
+            &mac_colon,
+            raop_prefix,
+            raop_port,
+        ) {
             Ok(b) => Some(b),
             Err(e) => {
-                tracing::error!(%e, "Bonjour registration failed");
+                tracing::error!(%e, "AirPlay discovery registration failed");
                 unsafe {
                     fn_raop_stop(raop);
                     fn_raop_destroy(raop);
@@ -1651,8 +1962,8 @@ impl DirectShairplayHost {
         }
     }
 
-    /// Call regularly. Announces the receiver again after the PC changes network or wakes up;
-    /// otherwise phones keep seeing the old address, or nothing at all.
+    /// Call regularly. Monitors Bonjour Service health, heals automatically if Bonjour stops
+    /// (failing over to Pure-Rust Multi-NIC mDNS), and re-announces after network changes or sleep.
     pub fn maintain(&mut self) {
         let adv = &mut self.advertising;
         let gap = adv.last_check.elapsed();
@@ -1664,6 +1975,26 @@ impl DirectShairplayHost {
             tracing::info!(?gap, "resumed from sleep");
             adv.ips.clear();
         }
+
+        // Self-healing health check: if Apple Bonjour Service stopped/crashed mid-session,
+        // immediately fail over to Pure-Rust Multi-NIC mDNS so AirPlay stays online!
+        let dead = self.bonjour.as_ref().is_none_or(|d| !d.is_alive());
+        if dead {
+            tracing::warn!("AirPlay discovery backend went offline; healing automatically");
+            self.bonjour = None;
+            if let Ok(d) = AirPlayDiscovery::register_auto(
+                &adv.server_name,
+                &adv.mac_colon,
+                &adv.raop_prefix,
+                adv.port,
+            ) {
+                self.bonjour = Some(d);
+            }
+            adv.ips = lan_ips();
+            adv.changed_ips.clear();
+            return;
+        }
+
         let now = lan_ips();
         if now.is_empty() || now == adv.ips {
             adv.changed_ips.clear();
@@ -1674,17 +2005,28 @@ impl DirectShairplayHost {
             return;
         }
         tracing::info!(?now, before = ?adv.ips, "network changed; announcing AirPlay again");
-        self.bonjour = None;
-        match BonjourReg::register(&adv.server_name, &adv.mac_colon, &adv.raop_prefix, adv.port) {
-            Ok(b) => {
-                self.bonjour = Some(b);
-                adv.ips = now;
-                adv.changed_ips.clear();
+        if self.bonjour.as_ref().is_some_and(AirPlayDiscovery::is_bonjour) {
+            self.bonjour = None;
+            match AirPlayDiscovery::register_auto(
+                &adv.server_name,
+                &adv.mac_colon,
+                &adv.raop_prefix,
+                adv.port,
+            ) {
+                Ok(b) => {
+                    self.bonjour = Some(b);
+                    adv.ips = now;
+                    adv.changed_ips.clear();
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "announcing AirPlay failed; retrying");
+                    adv.ips.clear();
+                }
             }
-            Err(e) => {
-                tracing::warn!(%e, "announcing AirPlay failed; retrying");
-                adv.ips.clear();
-            }
+        } else {
+            // PureRustMultiNicMdns already tracks NIC changes internally; just sync snapshot.
+            adv.ips = now;
+            adv.changed_ips.clear();
         }
     }
 

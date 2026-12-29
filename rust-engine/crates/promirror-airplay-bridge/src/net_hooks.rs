@@ -462,6 +462,98 @@ pub(crate) fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
     out
 }
 
+/// Returns ALL active IPv4 addresses on operational Ethernet/Wi-Fi/Hotspot adapters suitable
+/// for AirPlay mDNS advertising (excluding loopback `127.*`, unspecified `0.0.0.0`, and APIPA
+/// `169.254.*`). Gatewayed LAN/Wi-Fi adapters come first, followed by Windows Mobile Hotspot
+/// (`192.168.137.*`) and other private subnets.
+pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut buf_len = 16 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ret = u32::MAX;
+    for _ in 0..3 {
+        buf.resize(buf_len as usize / 8 + 1, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            )
+        };
+        if ret != windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW.0 {
+            break;
+        }
+    }
+    if ret == 0 {
+        unsafe {
+            let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !cur.is_null() {
+                let a = &*cur;
+                if a.OperStatus == IfOperStatusUp && (a.IfType == 6 || a.IfType == 71) {
+                    let mut has_gw = false;
+                    let mut gw = a.FirstGatewayAddress;
+                    while !gw.is_null() {
+                        let sa = (*gw).Address.lpSockaddr;
+                        if !sa.is_null() && (*sa).sa_family == AF_INET {
+                            let sin = &*(sa as *const SOCKADDR_IN);
+                            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                            if !ip.is_unspecified() {
+                                has_gw = true;
+                                break;
+                            }
+                        }
+                        gw = (*gw).Next;
+                    }
+                    let mut ua = a.FirstUnicastAddress;
+                    while !ua.is_null() {
+                        let sa = (*ua).Address.lpSockaddr;
+                        if !sa.is_null() && (*sa).sa_family == AF_INET {
+                            let sin = &*(sa as *const SOCKADDR_IN);
+                            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                                if has_gw {
+                                    primary.push(ip);
+                                } else if ip.is_private() {
+                                    secondary.push(ip);
+                                }
+                            }
+                        }
+                        ua = (*ua).Next;
+                    }
+                }
+                cur = a.Next;
+            }
+        }
+    }
+    primary.extend(secondary);
+    let mut dedup = Vec::with_capacity(primary.len());
+    for ip in primary {
+        if !dedup.contains(&ip) {
+            dedup.push(ip);
+        }
+    }
+    dedup
+}
+
+pub(crate) unsafe fn disable_udp_connreset(s: SOCKET) {
+    let mut disable_reset = 0u32;
+    let mut returned = 0u32;
+    let _ = WSAIoctl(
+        s,
+        SIO_UDP_CONNRESET,
+        &mut disable_reset as *mut u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+        std::ptr::null_mut(),
+        0,
+        &mut returned,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+    );
+}
+
 unsafe extern "system" fn hooked_gethostbyname(name: *const c_char) -> *mut Hostent {
     let orig = match ORIG_GETHOSTBYNAME.get() {
         Some(f) => *f,

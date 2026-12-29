@@ -2,7 +2,7 @@
 ; Standalone offline installer (Direct3D11 + Dedicated Output Window + iOS AirPlay & USB + 4 Native-Aspect Virtual Cameras)
 
 #define MyAppName "ProMirror"
-#define MyAppVersion "2.5.7"
+#define MyAppVersion "2.5.8"
 #ifndef MyStageDir
   #define MyStageDir "..\dist\ProMirror-Rust-" + MyAppVersion
 #endif
@@ -68,7 +68,8 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""ProMirr
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""ProMirror AirPlay Mirror (UDP 7000,7100)"" dir=in action=allow protocol=UDP localport=7000,7100 profile=any"; Flags: runhidden
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""ProMirror Bonjour mDNS (UDP 5353)"" dir=in action=allow protocol=UDP localport=5353 profile=any"; Flags: runhidden
 
-; Ensure Bonjour Service is started
+; Ensure Bonjour Service is set to Automatic (in case it was previously Disabled) and started
+Filename: "sc.exe"; Parameters: "config ""Bonjour Service"" start= auto"; StatusMsg: "Enabling Apple Bonjour Service..."; Flags: runhidden
 Filename: "net.exe"; Parameters: "start ""Bonjour Service"""; Flags: runhidden
 
 ; Launch after setup

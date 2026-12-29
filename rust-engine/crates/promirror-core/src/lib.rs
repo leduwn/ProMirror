@@ -5,6 +5,7 @@ pub mod audio_route;
 pub mod backoff;
 pub mod jitter;
 pub mod latency;
+pub mod mdns;
 pub mod pacer;
 pub mod placement;
 pub mod recovery;

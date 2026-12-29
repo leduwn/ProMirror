@@ -14,6 +14,7 @@
 
 - **Kết nối kép linh hoạt cho iPhone & iPad**:
   - **AirPlay Wi-Fi (60 FPS)**: Hỗ trợ chọn độ phân giải **720P / 1080P / 2K / 4K Gốc** (khung vuông cân đối cho cả dọc & ngang trên mọi đời iPhone và iPad).
+  - **Phát hiện AirPlay 2 tầng tự phục hồi (Dual-Engine Discovery)**: Ưu tiên **Apple Bonjour Service** chính chủ (bản Setup tự cài `Bonjour64.msi` offline và tự bật `Automatic`), tự động chuyển sang **Pure-Rust Multi-NIC mDNS (RFC 6762/6763)** có hỗ trợ phản hồi unicast `QU` trên toàn bộ card Wi-Fi / LAN / Hotspot nếu máy chưa cài Bonjour (kể cả bản Portable trên máy trắng) hoặc khi dịch vụ Bonjour bị tắt giữa chừng.
   - **Cắm dây USB trực tiếp (CMIO Pure Rust)**: Tự động nhận thiết bị qua cáp Lightning / USB-C với độ trễ cực thấp, hỗ trợ chuyển tiếp tức thì từ AirPlay sang USB khi cắm sạc cùng máy.
   - **Đa thiết bị đồng thời**: Chiếu tối đa **4 thiết bị** cùng lúc, tự động sắp xếp bố cục cửa sổ và cấp phát Camera ảo độc lập.
 - **Cửa sổ Output chuyên biệt cho Livestream (nét căng & đúng tỉ lệ gốc)**:
@@ -39,8 +40,8 @@ Tải bản phát hành mới nhất tại trang [**Releases**](https://github.c
 
 | Gói phát hành | Mô tả |
 | :--- | :--- |
-| **`ProMirror_Setup_v2.5.7.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
-| **`ProMirror-Portable-v2.5.7.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), không cần cài đặt. |
+| **`ProMirror_Setup_v2.5.8.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour + bật Automatic, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
+| **`ProMirror-Portable-v2.5.8.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), chạy được AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust Multi-NIC mDNS. |
 
 ### Phím tắt nhanh
 | Phím tắt | Chức năng |
@@ -105,7 +106,7 @@ ProMirror/
 ```powershell
 Set-Location rust-engine
 
-# 1. Chạy toàn bộ bộ kiểm thử tự động (109 tests, bao gồm biên dịch shader HLSL trên D3D11)
+# 1. Chạy toàn bộ bộ kiểm thử tự động (111 tests, bao gồm shader HLSL D3D11 & RFC 6762 mDNS)
 cargo test --workspace --exclude promirror-airplay-bridge
 
 # 2. Biên dịch ứng dụng chính 64-bit (Release)
@@ -122,6 +123,7 @@ cargo build --release -p promirror-vcam
 
 ## Nhật ký phiên bản gần đây
 
+- **`v2.5.8`**: Nâng cấp hệ thống phát hiện AirPlay 2 tầng tự phục hồi (ưu tiên Apple Bonjour + kiểm tra socket `DNSServiceRefSockFD` sống/chết + tự động fallback sang **Pure-Rust Multi-NIC mDNS RFC 6762/6763** hỗ trợ truy vấn unicast `QU` & đa card Wi-Fi/LAN/Hotspot); thêm `sc config "Bonjour Service" start= auto` trong bộ cài.
 - **`v2.5.7`**: Nâng cấp toàn diện luồng âm thanh (sửa bộ đếm overdue + crossfade PLC 1,1 ms, đệm UDP 1 MiB, WASAPI `AVRT_PRIORITY_CRITICAL` + chu kỳ `2 ms`, tự hạ trễ sau Sleep/Wake, Jitter 2 tầng & hồi trễ nhanh gấp đôi).
 - **`v2.5.6`**: Kết nối trực tiếp chế độ màu `Rực rỡ / Tiêu chuẩn` và đủ 5 thanh kéo GPU (thêm Nhiệt độ màu & Độ nét CAS) vào Output & VCam; đồng nhất toán học màu BT.709; khoá cửa sổ Output đúng tỉ lệ gốc pixel chẵn (`exact_native_even_bounds`) và gỡ thu nhỏ 2 lần.
 - **`v2.5.5`**: Nâng cấp shader GPU lên **4×4 Lanczos-2 + Anti-Ringing + H.264 Left Chroma Siting**; dựng lại chuẩn khung Preview iPad 9-slice tích hợp camera, nút Home và cụm điều khiển trên viền trắng.

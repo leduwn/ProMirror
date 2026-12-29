@@ -549,21 +549,14 @@ impl PureRustMdnsAdvertiser {
                     };
                     link.announce_if_due();
 
-                    if let Ok((n, _src)) = link.sock.recv_from(&mut rx) {
-                        if n >= 12 {
-                            // Standard DNS query has QR bit (0x8000) == 0 and QDCOUNT > 0
-                            let flags = u16::from_be_bytes([rx[2], rx[3]]);
-                            let qdcount = u16::from_be_bytes([rx[4], rx[5]]);
-                            if (flags & 0x8000) == 0 && qdcount > 0 {
-                                let payload = &rx[12..n];
-                                if contains_ascii_ci(payload, b"airplay")
-                                    || contains_ascii_ci(payload, b"raop")
-                                    || contains_ascii_ci(payload, b"_dns-sd")
-                                    || contains_ascii_ci(payload, host_label.as_bytes())
-                                {
-                                    link.send(&link.announcement);
-                                }
-                            }
+                    if let Ok((n, src)) = link.sock.recv_from(&mut rx) {
+                        let reply =
+                            promirror_core::mdns::classify_query(&rx[..n], &host_label, src.port());
+                        if reply.unicast {
+                            let _ = link.sock.send_to(&link.announcement, src);
+                        }
+                        if reply.multicast {
+                            link.send(&link.announcement);
                         }
                     }
                 }
@@ -586,15 +579,6 @@ impl Drop for PureRustMdnsAdvertiser {
             let _ = h.join();
         }
     }
-}
-
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Unified AirPlay advertiser: uses 64-bit Apple Bonjour (`dnssd.dll`) when available,
