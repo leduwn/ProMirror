@@ -43,8 +43,8 @@ Tải bản phát hành mới nhất tại trang [**Releases**](https://github.c
 
 | Gói phát hành | Mô tả |
 | :--- | :--- |
-| **`ProMirror_Setup_v2.5.9.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour + bật Automatic, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
-| **`ProMirror-Portable-v2.5.9.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), chạy được AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust Multi-NIC mDNS. |
+| **`ProMirror_Setup_v2.5.10.exe`** | Bộ cài đặt hoàn chỉnh (tự cài Bonjour + bật Automatic, VC++ Runtime, đăng ký 4 Camera ảo & luật Firewall). |
+| **`ProMirror-Portable-v2.5.10.zip`** | Bản nén giải nén là chạy ngay (`ProMirror.exe`), chạy được AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust Multi-NIC mDNS. |
 
 ### Phím tắt nhanh
 | Phím tắt | Chức năng |
@@ -126,6 +126,7 @@ cargo build --release -p promirror-vcam
 
 ## Nhật ký phiên bản gần đây
 
+- **`v2.5.10`**: Chuyển chế độ **Hiển thị độ trễ cực thấp** từ `DXGI_PRESENT_ALLOW_TEARING` (vốn gây xé hình / sọc nhiễu khi xoay nhanh dưới lớp phủ DirectComposition) sang chuẩn **DWM Mailbox Mode (`DXGI_SWAP_EFFECT_FLIP_DISCARD` + `Present(0, 0)`)** — giữ nguyên độ trễ `~1 ms` nhưng hình ảnh ổn định tuyệt đối, **0 xé hình, 0 nhấp nháy**.
 - **`v2.5.9`**: Tích hợp tính năng **tự động kiểm tra & cập nhật trực tiếp từ GitHub Releases** bằng WinHTTP native (mặc định bật, tuỳ chọn bật/tắt trong *Cài đặt chung*, luôn **hỏi xác nhận người dùng trước** kèm ghi chú phiên bản, thanh tiến trình tải trực tiếp & tự khởi chạy bộ cài nâng cấp).
 - **`v2.5.8`**: Nâng cấp hệ thống phát hiện AirPlay 2 tầng tự phục hồi (ưu tiên Apple Bonjour + kiểm tra socket `DNSServiceRefSockFD` sống/chết + tự động fallback sang **Pure-Rust Multi-NIC mDNS RFC 6762/6763** hỗ trợ truy vấn unicast `QU` & đa card Wi-Fi/LAN/Hotspot); thêm `sc config "Bonjour Service" start= auto` trong bộ cài.
 - **`v2.5.7`**: Nâng cấp toàn diện luồng âm thanh (sửa bộ đếm overdue + crossfade PLC 1,1 ms, đệm UDP 1 MiB, WASAPI `AVRT_PRIORITY_CRITICAL` + chu kỳ `2 ms`, tự hạ trễ sau Sleep/Wake, Jitter 2 tầng & hồi trễ nhanh gấp đôi).

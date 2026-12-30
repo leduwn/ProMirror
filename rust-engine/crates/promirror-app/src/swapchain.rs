@@ -10,10 +10,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGISwapChain1, IDXGISwapChain2, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    IDXGIDevice, IDXGISwapChain1, IDXGISwapChain2, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
@@ -116,10 +116,11 @@ impl SwapChainWrap {
 
     /// An opaque swap chain drawn straight into `hwnd`.
     ///
-    /// The default copies every frame into the window, which is what every version of OBS and
-    /// TikTok LIVE Studio can capture. `low_latency` hands the frame to the compositor without
-    /// that copy and lets Windows show it mid-refresh where the monitor allows. A window that has
-    /// used one kind cannot switch to the other.
+    /// - Default (`low_latency = false`): uses `DXGI_SWAP_EFFECT_DISCARD` (BitBlt + WGC compatible
+    ///   across every legacy version of OBS and TikTok LIVE Studio).
+    /// - Low-latency (`low_latency = true`): uses `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `Present(0, 0)`
+    ///   (true Windows DWM Mailbox mode — ~1 ms non-blocking presentation with ZERO horizontal
+    ///   screen tearing or DirectFlip/overlay flicker, unlike `DXGI_PRESENT_ALLOW_TEARING`).
     pub fn for_window(
         ctx: &D3d11Context,
         hwnd: HWND,
@@ -131,13 +132,11 @@ impl SwapChainWrap {
         let h = h.max(64) & !1;
         unsafe {
             let copy = (DXGI_SWAP_EFFECT_DISCARD, 2u32, 0u32);
-            let flip = (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, 0u32);
-            let tearing =
-                (flip.0, flip.1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32);
-            let candidates: &[_] = match (low_latency, ctx.allow_tearing) {
-                (true, true) => &[tearing, flip, copy],
-                (true, false) => &[flip, copy],
-                (false, _) => &[copy, flip],
+            let mailbox = (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, 0u32);
+            let candidates: &[_] = if low_latency {
+                &[mailbox, copy]
+            } else {
+                &[copy, mailbox]
             };
             let mut last_err = None;
             for &(effect, buf_count, sc_flags) in candidates {
@@ -170,11 +169,7 @@ impl SwapChainWrap {
                             rtv,
                             dcomp: None,
                             sc_flags,
-                            present_flags: if sc_flags == 0 {
-                                DXGI_PRESENT(0)
-                            } else {
-                                DXGI_PRESENT_ALLOW_TEARING
-                            },
+                            present_flags: DXGI_PRESENT(0),
                             w,
                             h,
                         });

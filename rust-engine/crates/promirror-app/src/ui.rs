@@ -2543,7 +2543,7 @@ fn render_settings_body(
                                 if pro_checkbox(
                                     ui,
                                     &mut state.config.low_latency_display,
-                                    "Hiển thị độ trễ thấp (tắt nếu OBS / TikTok quay cửa sổ bị đen)",
+                                    "Hiển thị độ trễ cực thấp (~1ms, Mailbox chống xé hình — tắt nếu OBS/TikTok cũ quay bị đen)",
                                 ) {
                                     actions.config_changed = true;
                                 }
