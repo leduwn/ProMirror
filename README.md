@@ -4,9 +4,14 @@
 
 # ProMirror
 
-**Phản chiếu màn hình iPhone & iPad sang Windows siêu mượt 60 FPS — độ trễ cực thấp cho Livestream & Gaming.**
+**Ultra-low-latency 60 FPS iPhone & iPad screen mirroring for Windows — built for Livestreaming & Gaming.**
 
 *Pure Rust 64-bit • Direct3D 11 • D3D11VA Hardware Zero-Copy • AirPlay Wi-Fi & USB*
+
+<p>
+  <b>English</b> •
+  <a href="README.vi.md">Tiếng Việt</a>
+</p>
 
 <p>
   <a href="https://github.com/leduwn/ProMirror/releases/latest">
@@ -23,62 +28,62 @@
 </p>
 
 <p>
-  <a href="#tính-năng-nổi-bật">Tính năng</a> •
-  <a href="#tải-về--cài-đặt">Tải về</a> •
-  <a href="#tối-ưu-cho-obs--tiktok-live-studio">OBS &amp; TikTok</a> •
-  <a href="#kiến-trúc-hệ-thống">Kiến trúc</a> •
-  <a href="#biên-dịch-từ-mã-nguồn">Biên dịch</a> •
-  <a href="#giấy-phép">Giấy phép</a>
+  <a href="#key-features">Features</a> •
+  <a href="#download--installation">Download</a> •
+  <a href="#obs--tiktok-live-studio-setup">OBS &amp; TikTok</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#building-from-source">Build</a> •
+  <a href="#license">License</a>
 </p>
 
 </div>
 
 ---
 
-## Tổng quan
+## Overview
 
-**ProMirror** là ứng dụng phản chiếu màn hình **iPhone / iPad sang Windows 64-bit** viết bằng Rust, tập trung tối đa vào **độ nét chuẩn tỉ lệ gốc**, **độ trễ siêu thấp (~1 ms pipeline GPU)** và **âm thanh WASAPI ổn định** cho streamer sử dụng **OBS Studio**, **TikTok LIVE Studio** và **Discord**.
+**ProMirror** is a 64-bit **Pure Rust** iOS screen mirroring receiver for Windows, engineered for **native-aspect sharpness**, **~1 ms GPU pipeline latency**, and **rock-solid WASAPI audio** in **OBS Studio**, **TikTok LIVE Studio**, and **Discord**.
 
-Không cần bật *Developer Mode* trên iOS, tự động tận dụng phần cứng giải mã **NVIDIA NVDEC / AMD / Intel QuickSync**, hỗ trợ cùng lúc tối đa **4 thiết bị** và **4 Camera ảo độc lập**.
+No iOS *Developer Mode* required. Automatically prioritizes hardware H.264 decoding on **NVIDIA NVDEC / AMD / Intel QuickSync**, supports up to **4 simultaneous iOS devices**, and exposes **4 independent Virtual Cameras**.
 
 ---
 
-## Tính năng nổi bật
+## Key Features
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Kết nối kép AirPlay &amp; USB iOS</h3>
+      <h3>Dual AirPlay &amp; Wired USB iOS</h3>
       <ul>
-        <li><b>AirPlay Wi-Fi 60 FPS</b>: Hỗ trợ 720P / 1080P / 2K / 4K Gốc, khung vuông cân đối cho cả dọc &amp; ngang trên iPhone và iPad.</li>
-        <li><b>Cắm dây USB CMIO (Pure Rust)</b>: Trễ cực thấp, không cần Developer Mode, tự chuyển tiếp tức thì từ AirPlay sang USB khi cắm cáp cùng máy.</li>
-        <li><b>Phát hiện AirPlay 2 tầng tự phục hồi</b>: Ưu tiên Apple Bonjour chính chủ và tự động dự phòng bằng <b>Pure-Rust Multi-NIC mDNS (RFC 6762)</b> hỗ trợ truy vấn unicast <code>QU</code> trên mọi card Wi-Fi / LAN / Hotspot.</li>
+        <li><b>AirPlay Wi-Fi (60 FPS)</b>: Selectable 720P / 1080P / 2K / 4K Native resolutions with balanced square virtual displays for both portrait &amp; landscape on iPhone and iPad.</li>
+        <li><b>Pure-Rust Wired USB (CMIO)</b>: Ultra-low-latency Lightning / USB-C mirroring with zero Developer Mode requirement and seamless AirPlay → USB handover when plugging in the same device.</li>
+        <li><b>Self-Healing Dual-Engine Discovery</b>: Prefers official Apple Bonjour Service and automatically fails over to a <b>Pure-Rust Multi-NIC mDNS responder (RFC 6762)</b> supporting unicast <code>QU</code> queries across Wi-Fi, Ethernet &amp; Mobile Hotspot.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>Cửa sổ Output nét căng chuẩn tỉ lệ gốc</h3>
+      <h3>Razor-Sharp Native-Aspect Output Window</h3>
       <ul>
-        <li><b>Tách biệt Preview &amp; Output</b>: Cửa sổ <code>ProMirror Output</code> thuần video không viền, không nút bấm, tách riêng hoàn toàn khỏi khung viền iPhone / iPad 9-slice.</li>
-        <li><b>Shader GPU Direct3D 11</b>: Bộ lọc <b>4×4 Separable Lanczos-2 + Anti-Ringing</b>, 5-tap Catmull-Rom, chuẩn <b>H.264 Left Chroma Siting</b> và tăng nét <b>CAS</b>.</li>
-        <li><b>Khoá pixel chẵn đúng tỉ lệ gốc</b>: Sai số tỉ lệ &lt; 0.15%, DWM Mailbox Mode (~1 ms, 0 xé hình), không viền đen trên OBS / TikTok.</li>
+        <li><b>Dedicated Preview &amp; Output Split</b>: A clean borderless <code>ProMirror Output</code> window with zero toolbars or chrome, cleanly separated from the iPhone / 9-slice iPad Preview bezel.</li>
+        <li><b>Custom Direct3D 11 HLSL Pipeline</b>: <b>4×4 Separable Lanczos-2 + Anti-Ringing</b> downscaling, 5-tap Catmull-Rom upscaling, accurate <b>H.264 Left Chroma Siting</b>, and adaptive <b>CAS</b> sharpening.</li>
+        <li><b>Even-Pixel Native Aspect Lock</b>: Keeps aspect ratio error &lt; 0.15% with even physical pixels, tear-free <b>DWM Mailbox Mode (~1 ms)</b>, and zero black borders in OBS / TikTok.</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Âm thanh WASAPI siêu ổn định</h3>
+      <h3>Ultra-Low-Latency WASAPI Audio</h3>
       <ul>
-        <li><b>Ưu tiên thời gian thực</b>: Chạy trên MMCSS <code>Pro Audio</code> (<code>AVRT_PRIORITY_CRITICAL</code>) với <code>IAudioClient3</code> chu kỳ thấp tới <code>2.67 ms</code>, tự hồi phục sau Sleep/Wake.</li>
-        <li><b>Chống giật &amp; trễ thấp</b>: Bộ đệm Jitter 2 tầng thông minh, Catmull-Rom Adaptive Resampler và crossfade PLC 1,1 ms khi rớt gói Wi-Fi.</li>
-        <li><b>Định tuyến linh hoạt</b>: Chọn trực tiếp Loa, Tai nghe hoặc <b>VB-Cable (<code>CABLE Input</code>)</b>, tắt/mở tiếng &amp; chỉnh âm lượng 0–200%.</li>
+        <li><b>Real-Time Priority</b>: Runs on Windows MMCSS <code>Pro Audio</code> (<code>AVRT_PRIORITY_CRITICAL</code>) with <code>IAudioClient3</code> periods down to <code>2.67 ms</code> and automatic latency recovery after Sleep/Wake.</li>
+        <li><b>Glitch-Free Adaptive Buffering</b>: Two-stage jitter floor, drift-tracking Catmull-Rom resampler, 1 MiB UDP audio buffer, and click-free 1.1 ms crossfade PLC on Wi-Fi packet loss.</li>
+        <li><b>Flexible Output Routing</b>: Direct selection of Speakers, Headsets, or <b>VB-Cable (<code>CABLE Input</code>)</b>, instant mute, and 0–200% gain control.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>Tiện ích chuyên cho Streamer</h3>
+      <h3>Streamer-Ready Tools</h3>
       <ul>
-        <li><b>Chỉnh màu GPU thời gian thực</b>: Chế độ <i>Tiêu chuẩn / Rực rỡ</i>, 3 preset (<i>Gốc / PUBG Mobile / Dịu mắt</i>) và 5 thanh kéo (Độ sáng, Bão hòa, Tương phản, Nhiệt độ màu, Độ nét CAS) đồng bộ lên Output, Preview &amp; Camera ảo.</li>
-        <li><b>4 Camera ảo độc lập</b>: <code>ProMirror Video 1..4</code> xuất trực tiếp NV12/YUY2 trên GPU, có công tắc Bật/Tắt giải phóng 100% tài nguyên.</li>
-        <li><b>Tự động cập nhật GitHub Releases</b>: Kiểm tra bản mới qua WinHTTP native (mặc định bật, luôn hỏi xác nhận trước khi tải &amp; cài).</li>
+        <li><b>Real-Time GPU Color Grading</b>: <i>Standard / Vivid</i> modes, 3 presets (<i>Original / PUBG Mobile / Eye Care</i>), and 5 GPU sliders (Brightness, Saturation, Contrast, Warmth, CAS Sharpness) applied identically across Output, Preview, Virtual Camera &amp; Screenshots.</li>
+        <li><b>4 Independent Virtual Cameras</b>: <code>ProMirror Video 1..4</code> with direct GPU NV12/YUY2 export and an On/Off toggle to eliminate idle overhead.</li>
+        <li><b>GitHub Releases Auto-Updater</b>: Lightweight native WinHTTP update checker (enabled by default, always prompts for confirmation before downloading &amp; installing).</li>
       </ul>
     </td>
   </tr>
@@ -86,49 +91,49 @@ Không cần bật *Developer Mode* trên iOS, tự động tận dụng phần 
 
 ---
 
-## Tải về & Cài đặt
+## Download & Installation
 
-Tải bản phát hành mới nhất tại [**GitHub Releases**](https://github.com/leduwn/ProMirror/releases/latest):
+Grab the latest build from [**GitHub Releases**](https://github.com/leduwn/ProMirror/releases/latest):
 
-| Phiên bản | Phù hợp cho | Bao gồm |
+| Package | Best For | Included |
 | :--- | :--- | :--- |
-| **`ProMirror_Setup_v*.exe`** *(Khuyến nghị)* | Người dùng phổ thông &amp; Streamer | Cài đặt 1 chạm, tự cài Apple Bonjour + bật `Automatic`, VC++ Runtime, đăng ký 4 Camera ảo &amp; mở Firewall. |
-| **`ProMirror-Portable-v*.zip`** | Dùng ngay không cần cài đặt | Giải nén và chạy `ProMirror.exe`; vẫn phát sóng AirPlay ngay cả trên máy chưa cài Bonjour nhờ Pure-Rust mDNS. |
+| **`ProMirror_Setup_v*.exe`** *(Recommended)* | Everyday Users &amp; Streamers | One-click offline installer: Apple Bonjour (auto-start), VC++ Runtime, 4 Virtual Camera slots &amp; Windows Firewall rules. |
+| **`ProMirror-Portable-v*.zip`** | Zero-Install / Portable Use | Extract and run `ProMirror.exe`; works over AirPlay even on fresh Windows machines without Bonjour via Pure-Rust mDNS. |
 
-### Yêu cầu hệ thống
-- **Hệ điều hành**: Windows 10 / Windows 11 (64-bit).
-- **Thiết bị**: iPhone / iPad (iOS / iPadOS hỗ trợ Screen Mirroring AirPlay hoặc kết nối cáp Lightning / USB-C).
-- **Đồ hoạ**: GPU hỗ trợ Direct3D 11 (tự động ưu tiên NVIDIA NVDEC / AMD GPU rời, tối ưu sẵn cho Intel QuickSync).
+### System Requirements
+- **OS**: Windows 10 / Windows 11 (64-bit).
+- **Device**: iPhone or iPad (iOS / iPadOS AirPlay Screen Mirroring or Lightning / USB-C cable).
+- **Graphics**: Direct3D 11 GPU (automatically prefers discrete NVIDIA NVDEC / AMD GPUs; optimized for Intel QuickSync iGPUs).
 
 ---
 
-## Tối ưu cho OBS & TikTok LIVE Studio
+## OBS & TikTok LIVE Studio Setup
 
-### 1. Quay cửa sổ Output *(Khuyến nghị — Nét nhất, độ trễ thấp nhất)*
-1. Thêm nguồn **Window Capture (Quay cửa sổ)** trong OBS Studio hoặc TikTok LIVE Studio.
-2. Chọn cửa sổ **`ProMirror Output - <Tên iPhone/iPad>`**.
-3. Trong *Cài đặt chung* của ProMirror:
-   - Bật **Ẩn khung viền điện thoại** để cửa sổ Output đạt độ phân giải vật lý tối đa trên màn hình.
-   - Bật **Hiển thị độ trễ cực thấp (~1ms, Mailbox chống xé hình)** để có độ phản hồi nhanh nhất *(chỉ tắt mục này nếu dùng phiên bản OBS/TikTok cũ bị đen màn hình)*.
+### 1. Output Window Capture *(Recommended — Sharpest & Lowest Latency)*
+1. Add a **Window Capture** source in OBS Studio or TikTok LIVE Studio.
+2. Select **`ProMirror Output - <Your iPhone/iPad>`**.
+3. In ProMirror *General Settings*:
+   - Enable **Hide phone bezel (Borderless)** to maximize the Output window's physical resolution.
+   - Enable **Ultra-low-latency display (~1ms, tear-free Mailbox)** for fastest response *(disable only if an older capture tool shows a black screen)*.
 
-### 2. Dùng Camera ảo *(Zoom, Discord, TikTok Camera)*
-1. Vào **Cài đặt phản chiếu điện thoại** → bật **Camera ảo** *(bấm **Đăng ký 4 Camera ảo** một lần nếu dùng bản Portable)*.
-2. Chọn nguồn **`ProMirror Video`** (hoặc `ProMirror Video 2..4` khi chiếu nhiều máy cùng lúc).
+### 2. Virtual Camera *(Zoom, Discord, Camera Sources)*
+1. Open **Phone Mirroring Settings** → toggle **Virtual Camera ON** *(click **Register 4 Virtual Cameras** once if running Portable)*.
+2. Select **`ProMirror Video`** (or `ProMirror Video 2..4` for multi-device setups) in your streaming/meeting app.
 
-### Phím tắt nhanh
+### Keyboard Shortcuts
 
-| Phím tắt | Thao tác |
+| Shortcut | Action |
 | :--- | :--- |
-| `F11` / Nhấp đúp màn hình | Bật / Tắt Toàn màn hình |
-| `Esc` | Thoát Toàn màn hình / Đóng Cài đặt |
-| `Ctrl + R` | Xoay màn hình 90° |
-| `Ctrl + S` | Chụp ảnh màn hình gốc từ GPU (PNG / JPG) |
-| `Ctrl + W` | Bật / Tắt Bảng vẽ chú thích (Whiteboard) |
-| `Ctrl + M` | Tắt / Bật tiếng nhanh |
+| `F11` / Double-Click | Toggle Fullscreen |
+| `Esc` | Exit Fullscreen / Close Settings |
+| `Ctrl + R` | Rotate 90° |
+| `Ctrl + S` | Capture Native-Resolution GPU Screenshot (PNG / JPG) |
+| `Ctrl + W` | Toggle Annotation Whiteboard |
+| `Ctrl + M` | Mute / Unmute WASAPI Audio |
 
 ---
 
-## Kiến trúc hệ thống
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -137,15 +142,15 @@ flowchart LR
         USB["USB Cable\n(CMIO H.264 + 48kHz LPCM)"]
     end
 
-    subgraph Capture["Thu nhận & Giải mã"]
+    subgraph Capture["Ingest & Hardware Decode"]
         BR["Discovery & RAOP\n(Bonjour + Pure-Rust mDNS)"]
         DEC["D3D11VA Hardware Zero-Copy\n(NVDEC / AMD / QuickSync)"]
-        AUD["WASAPI Engine\n(Jitter 2 tầng + Catmull-Rom)"]
+        AUD["WASAPI Engine\n(2-Stage Jitter + Catmull-Rom)"]
     end
 
-    subgraph Render["GPU Direct3D 11"]
+    subgraph Render["Direct3D 11 GPU Pipeline"]
         SH["HLSL Shader\nLanczos-2 + AR + CAS + BT.709"]
-        OUT["ProMirror Output\n(Mailbox ~1ms, Tỉ lệ gốc)"]
+        OUT["ProMirror Output\n(Mailbox ~1ms, Native Ratio)"]
         PRE["Preview Window\n(DirectComposition Bezel)"]
         VCAM["Virtual Camera 1..4\n(NV12 / YUY2 SHM)"]
     end
@@ -161,63 +166,63 @@ flowchart LR
     SH --> VCAM
 ```
 
-### Cấu trúc mã nguồn
+### Repository Structure
 
 ```text
 ProMirror/
 ├── rust-engine/
 │   ├── shaders/
 │   │   ├── nv12_to_bgra_bt709.hlsl      # Lanczos-2 + Anti-Ringing + Catmull-Rom + CAS + BT.709 Color Grading
-│   │   └── nv12_to_yuy2_bt709.hlsl      # Xuất NV12 / YUY2 trực tiếp trên GPU cho Camera ảo
+│   │   └── nv12_to_yuy2_bt709.hlsl      # Direct GPU NV12 / YUY2 exporter for Virtual Camera
 │   └── crates/
-│       ├── promirror-app/               # Ứng dụng 64-bit chính (UI egui/D3D11, Output/Preview, WinHTTP Updater)
-│       ├── promirror-media/             # D3D11Context, giải mã H.264 D3D11VA Zero-Copy, GPU Processor & VCam Exporter
-│       ├── promirror-audio/             # WASAPI IAudioClient3 độ trễ thấp, theo dõi đổi thiết bị nóng, MMCSS Pro Audio
-│       ├── promirror-core/              # RFC 6762 mDNS codec, JitterTarget 2 tầng, AdaptiveResampler, Pacer, Recovery
-│       ├── promirror-usb-ios/           # Bộ thu hình & âm thanh iOS cắm dây CMIO Pure Rust 64-bit (libusb0)
-│       ├── promirror-airplay/           # Giao thức AirPlay RTSP / FairPlay / Mirror / RTP Audio Pure Rust
-│       ├── promirror-airplay-bridge/    # Bridge 32-bit tối giản cho FairPlay & RAOP AAC-ELD (IAT hooks + Multi-NIC mDNS)
-│       ├── promirror-vcam/              # DirectShow / Media Foundation 4-slot Virtual Camera DLL
-│       └── promirror-ipc/               # Shared Memory Ring Buffer không khoá & H.264 SPS Zero-Reorder Patcher
+│       ├── promirror-app/               # Main 64-bit app (egui/D3D11 UI, Output/Preview, WinHTTP Updater)
+│       ├── promirror-media/             # D3D11Context, D3D11VA Zero-Copy H.264 decoder, GPU Processor & VCam Exporter
+│       ├── promirror-audio/             # Low-latency WASAPI IAudioClient3 engine, hot-plug monitor, MMCSS Pro Audio
+│       ├── promirror-core/              # RFC 6762 mDNS codec, 2-stage JitterTarget, AdaptiveResampler, Pacer, Recovery
+│       ├── promirror-usb-ios/           # Pure-Rust 64-bit wired iOS CMIO video/audio receiver (libusb0)
+│       ├── promirror-airplay/           # Pure-Rust AirPlay RTSP / FairPlay / Mirror / RTP Audio protocol crate
+│       ├── promirror-airplay-bridge/    # Minimal 32-bit FairPlay & RAOP AAC-ELD bridge (IAT hooks + Multi-NIC mDNS)
+│       ├── promirror-vcam/              # 4-slot DirectShow / Media Foundation Virtual Camera DLL
+│       └── promirror-ipc/               # Lock-free Shared Memory Ring Buffer & H.264 SPS Zero-Reorder Patcher
 ├── installer/
-│   └── ProMirror_Rust_Setup.iss         # Script đóng gói Inno Setup 6
-└── LICENSE                              # Giấy phép MIT
+│   └── ProMirror_Rust_Setup.iss         # Inno Setup 6 installer script
+└── LICENSE                              # MIT License
 ```
 
 ---
 
-## Biên dịch từ mã nguồn
+## Building from Source
 
-### Yêu cầu môi trường
-- **Rust** (MSVC toolchain) với đủ 2 target:
+### Prerequisites
+- **Rust** (MSVC toolchain) with both Windows targets:
   ```powershell
   rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
   ```
 - **Visual Studio Build Tools** (Desktop development with C++ & Windows 10/11 SDK).
-- **Inno Setup 6** *(tuỳ chọn, để đóng gói bộ cài `ProMirror_Setup_*.exe`)*.
+- **Inno Setup 6** *(optional, for building `ProMirror_Setup_*.exe`)*.
 
-### Kiểm thử & Biên dịch
+### Test & Build Commands
 
 ```powershell
 Set-Location rust-engine
 
-# Chạy toàn bộ bộ kiểm thử tự động (bao gồm biên dịch HLSL D3D11, mDNS RFC 6762, Jitter & Updater)
+# Run the full automated test suite (D3D11 HLSL shaders, RFC 6762 mDNS, Jitter, Resampler & Updater)
 cargo test --workspace --exclude promirror-airplay-bridge
 
-# Build ứng dụng chính 64-bit (Release)
+# Build the 64-bit main application (Release)
 cargo build --release -p promirror-app
 
-# Build Bridge 32-bit cho AirPlay FairPlay & RAOP (Release)
+# Build the 32-bit AirPlay FairPlay & RAOP bridge (Release)
 cargo build --release --target i686-pc-windows-msvc -p promirror-airplay-bridge --bin promirror-bridge-x86
 
-# Build DLL Camera ảo 64-bit (khi cần cập nhật promirror_vcam.dll)
+# Build the 64-bit Virtual Camera DLL (when updating promirror_vcam.dll)
 cargo build --release -p promirror-vcam
 ```
 
 ---
 
-## Giấy phép
+## License
 
-Mã nguồn trong kho lưu trữ này được phát hành theo [**Giấy phép MIT**](LICENSE) — `Copyright (c) 2026 leduwn`.
+The source code in this repository is licensed under the [**MIT License**](LICENSE) — `Copyright (c) 2026 leduwn`.
 
-> **Lưu ý về thành phần bên thứ ba (Third-Party Notices)**: Các gói cài đặt phát hành ở mục *Releases* có thể đính kèm một số thành phần runtime bên thứ ba (như Apple Bonjour, Microsoft Visual C++ Redistributable, `libshairplay-1` / LGPLv2.1 và các thư viện giải mã âm thanh đi kèm); các thành phần này tuân theo giấy phép gốc của từng nhà phát hành tương ứng.
+> **Third-Party Notices**: Prebuilt installer/portable bundles distributed via *Releases* may package third-party runtime components (such as Apple Bonjour, Microsoft Visual C++ Redistributable, `libshairplay-1` / LGPLv2.1, and accompanying audio codec libraries); each third-party component remains governed by its respective upstream license.
