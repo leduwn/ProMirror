@@ -300,7 +300,9 @@ static ORIG_RAOP_BUFFER_DEQUEUE: OnceLock<FnRaopBufferDequeue> = OnceLock::new()
 const AUDIO_EXPECTED_CADENCE: Duration = Duration::from_millis(12);
 /// Maximum time to wait AFTER a packet is overdue for RTCP UDP retransmission before skipping
 /// that 1 lost packet instead of letting `libshairplay-1.dll` stall for 32 packets (348 ms).
-const AUDIO_RESEND_MAX_WAIT: Duration = Duration::from_millis(24);
+/// 65 ms lets real Wi-Fi jitter & RTCP resends arrive cleanly inside the WASAPI cushion without
+/// prematurely discarding delayed packets.
+const AUDIO_RESEND_MAX_WAIT: Duration = Duration::from_millis(65);
 const AUDIO_MISSING_POLL_SLEEP: Duration = Duration::from_millis(1);
 
 thread_local! {
@@ -806,7 +808,10 @@ type FnDnsServiceRegisterRecord = unsafe extern "system" fn(
 type FnDnsServiceRefDeallocate = unsafe extern "system" fn(sd_ref: DnsServiceRef);
 type FnDnsServiceRefSockFd = unsafe extern "system" fn(sd_ref: DnsServiceRef) -> c_int;
 
-const K_DNS_SERVICE_FLAGS_SHARED: u32 = 0x10;
+/// RFC 6762 Section 6.1: `UNIQUE` (0x20) lets `mDNSResponder` claim exclusive ownership of our
+/// proxy hostname and immediately return an authoritative `NSEC` ("only type A, no AAAA") to
+/// iOS IPv6 queries, eliminating the 1-2 second iOS `AAAA` timeout during AirPlay connect!
+const K_DNS_SERVICE_FLAGS_UNIQUE: u32 = 0x20;
 const K_DNS_SERVICE_TYPE_A: u16 = 1;
 const K_DNS_SERVICE_CLASS_IN: u16 = 1;
 
@@ -934,7 +939,7 @@ impl BonjourReg {
                             let er = reg_record(
                                 record_conn,
                                 &mut rec_ref,
-                                K_DNS_SERVICE_FLAGS_SHARED,
+                                K_DNS_SERVICE_FLAGS_UNIQUE,
                                 if_index,
                                 host_c.as_ptr(),
                                 K_DNS_SERVICE_TYPE_A,

@@ -684,10 +684,14 @@ pub(crate) unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
     if accepted_client {
         let keepalive = 1i32.to_ne_bytes();
         let _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, Some(&keepalive));
+        // Relaxed keepalive (15s idle + 2s probe) survives temporary Wi-Fi congestion without
+        // dropping the RTSP control/event link prematurely (WSAETIMEDOUT 10060).
+        // Keep Windows default TCPAckFrequency (=2) so high-bitrate 2K AirPlay does not flood
+        // half-duplex 5 GHz Wi-Fi with ~4,000 tiny uplink ACK frames/sec.
         let mut ka = TcpKeepalive {
             onoff: 1,
-            keepalivetime_ms: 3000,
-            keepaliveinterval_ms: 1000,
+            keepalivetime_ms: 15_000,
+            keepaliveinterval_ms: 2_000,
         };
         let mut returned = 0u32;
         let _ = WSAIoctl(
@@ -695,19 +699,6 @@ pub(crate) unsafe fn tune_airplay_socket(s: SOCKET, accepted_client: bool) {
             SIO_KEEPALIVE_VALS,
             &mut ka as *mut TcpKeepalive as *const c_void,
             std::mem::size_of::<TcpKeepalive>() as u32,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
-        // Acknowledge every AirPlay video TCP segment immediately (kills 40-200ms Delayed ACK spikes).
-        let mut ack_freq = 1u32;
-        let _ = WSAIoctl(
-            s,
-            SIO_TCP_SET_ACK_FREQUENCY,
-            &mut ack_freq as *mut u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
             std::ptr::null_mut(),
             0,
             &mut returned,

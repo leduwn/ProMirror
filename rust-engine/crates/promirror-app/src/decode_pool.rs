@@ -443,6 +443,9 @@ struct StreamDecoder {
     capture_times: VecDeque<(i64, i64)>,
     decode_pts: i64,
     full_range: bool,
+    /// True once at least one packet has been fed to `decoder`, so an initial `PKT_FLAG_DISCONTINUITY`
+    /// on the very first IDR never tears down a freshly pre-warmed hardware decoder.
+    decoder_used: bool,
     no_output: Option<(Instant, u32)>,
     errors: u32,
 }
@@ -467,6 +470,7 @@ impl StreamDecoder {
             capture_times: VecDeque::with_capacity(32),
             decode_pts: 0,
             full_range: true,
+            decoder_used: false,
             no_output: None,
             errors: 0,
         }
@@ -495,6 +499,7 @@ impl StreamDecoder {
                             {
                                 self.decoder = Some(decoder);
                                 self.generation = generation;
+                                self.decoder_used = false;
                             }
                         }
                     }
@@ -507,6 +512,7 @@ impl StreamDecoder {
 
     fn reset(&mut self) {
         self.decoder = None;
+        self.decoder_used = false;
         self.capture_times.clear();
         self.no_output = None;
         self.errors = 0;
@@ -515,7 +521,7 @@ impl StreamDecoder {
     fn decode(&mut self, pkt: &StreamPkt, stop: &AtomicBool) {
         let stream_id = self.stream_id;
         let keyframe = pkt.flags & PKT_FLAG_KEYFRAME != 0;
-        if pkt.flags & PKT_FLAG_DISCONTINUITY != 0
+        if (pkt.flags & PKT_FLAG_DISCONTINUITY != 0 && self.decoder_used)
             || self.generation != self.device.generation.load(Ordering::Acquire)
         {
             self.reset();
@@ -570,6 +576,7 @@ impl StreamDecoder {
             }
         }
         let Some(decoder) = self.decoder.as_mut() else { return };
+        self.decoder_used = true;
 
         self.decode_pts += 16_667;
         if self.capture_times.len() == 32 {

@@ -42,7 +42,6 @@ use crate::frames::AppWakeEvent;
 const MIRROR_HEADER_SIZE: usize = 128;
 const MAX_MIRROR_PAYLOAD: usize = 16 * 1024 * 1024;
 const AIRPLAY_SO_RCVBUF_BYTES: i32 = 4 * 1024 * 1024;
-const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
 const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
 const STALE_CLOSE: Duration = Duration::from_secs(30);
 
@@ -76,10 +75,15 @@ unsafe fn tune_mirror_socket(s: SOCKET) {
     let _ = setsockopt(s, IPPROTO_TCP.0, TCP_NODELAY, Some(&nodelay));
     let keepalive = 1i32.to_ne_bytes();
     let _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, Some(&keepalive));
+    // Relaxed keepalive (15s idle + 2s probe) survives momentary Wi-Fi congestion and static
+    // iPhone screens without prematurely triggering WSAETIMEDOUT (10060).
+    // Deliberately keep Windows default TCPAckFrequency (=2) instead of 1: on 40-65 Mbps 2K
+    // AirPlay streams, ACKing every single segment floods half-duplex 5 GHz Wi-Fi with ~4,000
+    // tiny uplink ACK frames/sec, causing Wi-Fi collisions, 400 ms spikes, and link drops.
     let mut ka = TcpKeepalive {
         onoff: 1,
-        keepalivetime_ms: 3000,
-        keepaliveinterval_ms: 1000,
+        keepalivetime_ms: 15_000,
+        keepaliveinterval_ms: 2_000,
     };
     let mut returned = 0u32;
     let _ = WSAIoctl(
@@ -87,18 +91,6 @@ unsafe fn tune_mirror_socket(s: SOCKET) {
         SIO_KEEPALIVE_VALS,
         &mut ka as *mut TcpKeepalive as *const c_void,
         std::mem::size_of::<TcpKeepalive>() as u32,
-        std::ptr::null_mut(),
-        0,
-        &mut returned,
-        std::ptr::null_mut(),
-        std::ptr::null(),
-    );
-    let mut ack_freq = 1u32;
-    let _ = WSAIoctl(
-        s,
-        SIO_TCP_SET_ACK_FREQUENCY,
-        &mut ack_freq as *mut u32 as *const c_void,
-        std::mem::size_of::<u32>() as u32,
         std::ptr::null_mut(),
         0,
         &mut returned,

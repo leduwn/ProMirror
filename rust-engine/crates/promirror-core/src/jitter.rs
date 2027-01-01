@@ -9,7 +9,7 @@ const PEAK_SECONDS: usize = 20;
 /// Silence longer than this is a pause in playback, not a late packet.
 const PAUSE_MS: f64 = 150.0;
 const MARGIN_MS: f64 = 2.5;
-const MAX_JITTER_MS: f64 = 85.0;
+const MAX_JITTER_MS: f64 = 145.0;
 /// Hold the startup safety floor for this many seconds while observing real network jitter,
 /// then relax smoothly to `steady_floor_ms` so calm Wi-Fi / USB networks stay ultra-low latency.
 const WARMUP_MS: f64 = 3_000.0;

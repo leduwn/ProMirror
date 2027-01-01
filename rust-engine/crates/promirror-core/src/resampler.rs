@@ -117,6 +117,9 @@ pub struct AdaptiveResampler {
     phase: f64,
     prev: [[f32; 2]; 4],
     primed: bool,
+    /// True after a mid-stream underrun so playback resumes as soon as ~2 packets arrive (~22 ms)
+    /// instead of waiting in silence for the full `start_fill_ms` (100+ ms) to refill.
+    recovering: bool,
     /// Average level to keep in the buffer.
     target_fill_ms: f64,
     /// Level to start at. Sound starts when a packet arrives, which is when the buffer is at its
@@ -136,8 +139,9 @@ impl AdaptiveResampler {
             phase: 0.0,
             prev: [[0.0; 2]; 4],
             primed: false,
-            target_fill_ms: target_fill_ms.clamp(5.0, 150.0),
-            start_fill_ms: target_fill_ms.clamp(5.0, 150.0),
+            recovering: false,
+            target_fill_ms: target_fill_ms.clamp(5.0, 190.0),
+            start_fill_ms: target_fill_ms.clamp(5.0, 190.0),
             smooth_drift: 1.0,
             gain: 0.0,
             last_out: [0.0; 2],
@@ -148,18 +152,20 @@ impl AdaptiveResampler {
     /// Forgets the sound so far, for a new source on the same sound card.
     pub fn reset(&mut self) {
         self.cut_off();
+        self.recovering = false;
     }
 
     /// Prepares for a sound card that has played nothing yet.
     pub fn restart_output(&mut self) {
         self.cut_off();
+        self.recovering = false;
         self.tail = [0.0; 2];
         self.last_out = [0.0; 2];
     }
 
     /// `packet_ms` is the duration of the packets that fill the buffer.
     pub fn set_fill(&mut self, target_ms: f64, packet_ms: f64) {
-        self.target_fill_ms = target_ms.clamp(5.0, 150.0);
+        self.target_fill_ms = target_ms.clamp(5.0, 190.0);
         self.start_fill_ms = self.target_fill_ms + packet_ms / 2.0;
     }
 
@@ -192,18 +198,29 @@ impl AdaptiveResampler {
         let start = frames(self.start_fill_ms).max(needed_in);
 
         if !self.primed {
-            if ring.len() < start {
+            // Cold start waits for `start_fill_ms` so iOS's 90 ms initial burst trims cleanly.
+            // Mid-stream underrun recovery resumes as soon as ~18 ms is available so a short
+            // Wi-Fi hiccup never creates a 100+ ms silence hole; gentle drift refills afterward.
+            let min_resume = if self.recovering {
+                start.min(needed_in + frames(18.0))
+            } else {
+                start
+            };
+            if ring.len() < min_resume {
                 out.fill_with(|| self.fade_tail());
                 return;
             }
-            // iOS sends 85-90 ms at once when audio starts; begin with the newest part of it.
-            ring.advance(ring.len() - start);
+            if ring.len() > start {
+                // iOS sends 85-90 ms at once when audio starts; begin with the newest part of it.
+                ring.advance(ring.len() - start);
+            }
             self.prev = [[0.0; 2]; 4];
             self.phase = 1.0;
             self.smooth_drift = 1.0;
             self.gain = 0.0;
             self.primed = true;
-        } else if ring.len() > start + frames(self.target_fill_ms.clamp(35.0, 50.0)) {
+            self.recovering = false;
+        } else if ring.len() > start + frames(self.target_fill_ms.clamp(65.0, 95.0)) {
             // Far more than jitter explains: the backlog of a stall. Waiting for the speed
             // correction to absorb it would leave the sound late for many seconds.
             ring.skip_blended(ring.len() - start);
@@ -221,9 +238,11 @@ impl AdaptiveResampler {
         for i in 0..out.len() {
             while self.phase >= 1.0 {
                 let Some(next) = ring.peek(0) else {
-                    // Ran dry: fade to silence instead of stopping on a step.
+                    // Ran dry: fade to silence instead of stopping on a step, and mark fast
+                    // recovery so audio resumes immediately when the next packets arrive.
                     ring.underruns += 1;
                     self.cut_off();
+                    self.recovering = true;
                     out[i..].fill_with(|| self.fade_tail());
                     return;
                 };
@@ -379,5 +398,27 @@ mod tests {
                 assert!(out[block - 1][0].abs() < 0.001);
             }
         }
+    }
+
+    #[test]
+    fn mid_stream_underrun_resumes_fast_without_long_silence() {
+        let mut ring = StereoRing::new(32_768);
+        let mut r = AdaptiveResampler::new(110.0);
+        r.set_fill(110.0, 10.88);
+        let mut out = vec![[0.0f32; 2]; 480];
+
+        // Prime normally with 130 ms of sine wave, then drain to trigger an underrun.
+        ring.push_i16_bytes(&sine(6_240, 0), 2);
+        for _ in 0..14 {
+            r.process(&mut ring, 48_000, 48_000, 1.0, &mut out);
+        }
+        assert!(ring.underruns >= 1);
+
+        // Push just 30 ms (~3 Wi-Fi packets) — well below the 115 ms cold-start threshold!
+        // Audio MUST resume immediately instead of sitting silent waiting for 115 ms.
+        ring.push_i16_bytes(&sine(1_440, 0), 2);
+        r.process(&mut ring, 48_000, 48_000, 1.0, &mut out);
+        let peak = out.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.2, "expected immediate audio recovery after underrun, got peak={peak}");
     }
 }

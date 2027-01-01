@@ -495,7 +495,7 @@ impl Player {
         }
         Self {
             consumer,
-            ring: StereoRing::new(16384), // ~370 ms at 44.1 kHz
+            ring: StereoRing::new(32768), // ~743 ms at 44.1 kHz (absorbs large Wi-Fi bursts with 0 overruns)
             resampler: AdaptiveResampler::new(22.0),
             jitter: JitterTarget::with_floors(WIFI_STARTUP_JITTER_MS, WIFI_STEADY_JITTER_MS),
             in_rate: 44100,
