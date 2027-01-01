@@ -484,6 +484,20 @@ impl StreamDecoder {
             if pkt.kind == KIND_H264_EXTRADATA {
                 if is_annexb(&pkt.data) {
                     self.sps_pps = pkt.data;
+                    // Pre-warm hardware D3D11VA decoder as soon as SPS/PPS arrives so it is
+                    // already initialized before the first IDR finishes downloading over Wi-Fi.
+                    if self.decoder.is_none() {
+                        if let Some(info) = find_sps_in_annexb(&self.sps_pps) {
+                            self.full_range = info.full_range.unwrap_or(true);
+                            let (generation, manager) = self.device.get();
+                            if let Ok(decoder) =
+                                MfH264Decoder::new(manager.as_ref(), info.width, info.height)
+                            {
+                                self.decoder = Some(decoder);
+                                self.generation = generation;
+                            }
+                        }
+                    }
                 }
                 continue;
             }

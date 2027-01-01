@@ -143,8 +143,13 @@ impl FrameHub {
 
     pub fn set_low_latency(&self, enabled: bool) {
         self.low_latency.store(enabled, Ordering::Release);
+        // Keep the VBlank pacer active on AirPlay Wi-Fi (`steady == false`) even when
+        // `LowLatencyDisplay` (`FLIP_DISCARD` Mailbox) is enabled: frames arriving in an empty
+        // refresh still present with 0 ms added delay, while normal ±11 ms Wi-Fi jitter bursts
+        // are paced smoothly across refreshes instead of overwriting each other.
+        // USB cable streams (`steady == true`) stay immediate (0 buffer).
         for stream in self.streams.lock().unwrap().values_mut() {
-            stream.pacer.immediate = stream.steady || enabled;
+            stream.pacer.immediate = stream.steady;
         }
         self.wake.set();
     }
@@ -152,7 +157,7 @@ impl FrameHub {
     pub fn open(&self, stream_id: u32, steady: bool) -> Arc<StreamHealth> {
         let health = Arc::new(StreamHealth::default());
         let mut pacer = Pacer::default();
-        pacer.immediate = steady || self.low_latency.load(Ordering::Acquire);
+        pacer.immediate = steady;
         let stream = Stream {
             pacer,
             steady,

@@ -773,6 +773,7 @@ fn replace_sessions_for_ip(ip: Ipv4Addr) {
 // --- Pure-Rust Bonjour (`dnssd.dll`) RAII Advertiser ---
 
 type DnsServiceRef = *mut c_void;
+type DnsRecordRef = *mut c_void;
 type FnDnsServiceRegister = unsafe extern "system" fn(
     sd_ref: *mut DnsServiceRef,
     flags: u32,
@@ -787,15 +788,43 @@ type FnDnsServiceRegister = unsafe extern "system" fn(
     callback: *const c_void,
     context: *mut c_void,
 ) -> i32;
+type FnDnsServiceCreateConnection = unsafe extern "system" fn(sd_ref: *mut DnsServiceRef) -> i32;
+type FnDnsServiceRegisterRecord = unsafe extern "system" fn(
+    sd_ref: DnsServiceRef,
+    record_ref: *mut DnsRecordRef,
+    flags: u32,
+    interface_index: u32,
+    fullname: *const c_char,
+    rrtype: u16,
+    rrclass: u16,
+    rdlen: u16,
+    rdata: *const c_void,
+    ttl: u32,
+    callback: *const c_void,
+    context: *mut c_void,
+) -> i32;
 type FnDnsServiceRefDeallocate = unsafe extern "system" fn(sd_ref: DnsServiceRef);
 type FnDnsServiceRefSockFd = unsafe extern "system" fn(sd_ref: DnsServiceRef) -> c_int;
+
+const K_DNS_SERVICE_FLAGS_SHARED: u32 = 0x10;
+const K_DNS_SERVICE_TYPE_A: u16 = 1;
+const K_DNS_SERVICE_CLASS_IN: u16 = 1;
+
+unsafe extern "system" fn noop_record_reply(
+    _sd_ref: DnsServiceRef,
+    _record_ref: DnsRecordRef,
+    _flags: u32,
+    _error_code: i32,
+    _context: *mut c_void,
+) {
+}
 
 struct BonjourReg {
     module: HMODULE,
     dealloc: FnDnsServiceRefDeallocate,
     sock_fd: Option<FnDnsServiceRefSockFd>,
-    airplay_ref: DnsServiceRef,
-    raop_ref: DnsServiceRef,
+    record_conn: DnsServiceRef,
+    service_refs: Vec<DnsServiceRef>,
 }
 
 unsafe impl Send for BonjourReg {}
@@ -865,6 +894,8 @@ impl BonjourReg {
             let reg_p = GetProcAddress(module, PCSTR(b"DNSServiceRegister\0".as_ptr()));
             let dealloc_p = GetProcAddress(module, PCSTR(b"DNSServiceRefDeallocate\0".as_ptr()));
             let sockfd_p = GetProcAddress(module, PCSTR(b"DNSServiceRefSockFD\0".as_ptr()));
+            let conn_p = GetProcAddress(module, PCSTR(b"DNSServiceCreateConnection\0".as_ptr()));
+            let regrec_p = GetProcAddress(module, PCSTR(b"DNSServiceRegisterRecord\0".as_ptr()));
             let (Some(reg_fn), Some(dealloc_fn)) = (reg_p, dealloc_p) else {
                 let _ = FreeLibrary(module);
                 return Err("dnssd.dll missing DNSServiceRegister/Deallocate".into());
@@ -874,6 +905,122 @@ impl BonjourReg {
             let sock_fd: Option<FnDnsServiceRefSockFd> =
                 sockfd_p.map(|p| std::mem::transmute(p));
 
+            // Fast-Connect IPv4-only Proxy Host registration per active physical LAN/Wi-Fi NIC:
+            // When `host = NULL` and `ifIndex = 0`, Apple Bonjour advertises the PC's IPv6 AAAA
+            // records + Tailscale/WSL/Bluetooth virtual NICs, causing iPhone to spend 2-3 seconds
+            // timing out on unreachable IPv6/virtual addresses before falling back to IPv4.
+            // Registering a dedicated IPv4-only `A` record on each active physical NIC makes iOS
+            // connect on the very first SYN (~5 ms).
+            let nics = net_hooks::all_advertise_nics();
+            if let (Some(conn_fn), Some(regrec_fn)) = (conn_p, regrec_p) {
+                if !nics.is_empty() {
+                    let create_conn: FnDnsServiceCreateConnection = std::mem::transmute(conn_fn);
+                    let reg_record: FnDnsServiceRegisterRecord = std::mem::transmute(regrec_fn);
+                    let mut record_conn: DnsServiceRef = std::ptr::null_mut();
+                    if create_conn(&mut record_conn) == 0 && !record_conn.is_null() {
+                        let mut service_refs = Vec::new();
+                        let mut bound_nics = Vec::new();
+                        for &(if_index, ip) in &nics {
+                            let host_str = if nics.len() == 1 {
+                                format!("{}.local", spec.host_label)
+                            } else {
+                                format!("{}-{}.local", spec.host_label, if_index)
+                            };
+                            let Ok(host_c) = CString::new(host_str.as_str()) else {
+                                continue;
+                            };
+                            let octets = ip.octets();
+                            let mut rec_ref: DnsRecordRef = std::ptr::null_mut();
+                            let er = reg_record(
+                                record_conn,
+                                &mut rec_ref,
+                                K_DNS_SERVICE_FLAGS_SHARED,
+                                if_index,
+                                host_c.as_ptr(),
+                                K_DNS_SERVICE_TYPE_A,
+                                K_DNS_SERVICE_CLASS_IN,
+                                4,
+                                octets.as_ptr() as *const c_void,
+                                120,
+                                noop_record_reply as *const c_void,
+                                std::ptr::null_mut(),
+                            );
+                            if er != 0 {
+                                tracing::warn!(if_index, %ip, err = er, "DNSServiceRegisterRecord(A) failed");
+                                continue;
+                            }
+                            let mut airplay_ref: DnsServiceRef = std::ptr::null_mut();
+                            let e1 = register(
+                                &mut airplay_ref,
+                                0,
+                                if_index,
+                                name_c.as_ptr(),
+                                t_airplay.as_ptr(),
+                                std::ptr::null(),
+                                host_c.as_ptr(),
+                                spec.airplay_port.to_be(),
+                                spec.airplay_txt.len() as u16,
+                                spec.airplay_txt.as_ptr() as *const c_void,
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                            );
+                            if e1 != 0 {
+                                if !airplay_ref.is_null() {
+                                    dealloc(airplay_ref);
+                                }
+                                tracing::warn!(if_index, %ip, err = e1, "DNSServiceRegister(_airplay._tcp, IPv4-proxy) failed");
+                                continue;
+                            }
+                            let mut raop_ref: DnsServiceRef = std::ptr::null_mut();
+                            let e2 = register(
+                                &mut raop_ref,
+                                0,
+                                if_index,
+                                raop_name_c.as_ptr(),
+                                t_raop.as_ptr(),
+                                std::ptr::null(),
+                                host_c.as_ptr(),
+                                spec.raop_port.to_be(),
+                                spec.raop_txt.len() as u16,
+                                spec.raop_txt.as_ptr() as *const c_void,
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                            );
+                            if e2 != 0 {
+                                dealloc(airplay_ref);
+                                if !raop_ref.is_null() {
+                                    dealloc(raop_ref);
+                                }
+                                tracing::warn!(if_index, %ip, err = e2, "DNSServiceRegister(_raop._tcp, IPv4-proxy) failed");
+                                continue;
+                            }
+                            service_refs.push(airplay_ref);
+                            service_refs.push(raop_ref);
+                            bound_nics.push((if_index, ip));
+                        }
+                        if !service_refs.is_empty() {
+                            tracing::info!(
+                                server_name = %spec.service_name,
+                                port = spec.raop_port,
+                                nics = ?bound_nics,
+                                backend = "Apple Bonjour (dnssd.dll IPv4-only fast-connect)",
+                                "AirPlay _airplay._tcp & _raop._tcp registered"
+                            );
+                            return Ok(Self {
+                                module,
+                                dealloc,
+                                sock_fd,
+                                record_conn,
+                                service_refs,
+                            });
+                        }
+                        dealloc(record_conn);
+                    }
+                }
+            }
+
+            // Classic fallback (interfaceIndex = 0, default host) if no active physical NIC or
+            // proxy record registration was rejected.
             let mut airplay_ref: DnsServiceRef = std::ptr::null_mut();
             let e1 = register(
                 &mut airplay_ref,
@@ -931,8 +1078,8 @@ impl BonjourReg {
                 module,
                 dealloc,
                 sock_fd,
-                airplay_ref,
-                raop_ref,
+                record_conn: std::ptr::null_mut(),
+                service_refs: vec![airplay_ref, raop_ref],
             })
         }
     }
@@ -943,8 +1090,11 @@ impl BonjourReg {
         let Some(get_fd) = self.sock_fd else {
             return true;
         };
+        let Some(&first_ref) = self.service_refs.first() else {
+            return false;
+        };
         unsafe {
-            let fd = get_fd(self.airplay_ref);
+            let fd = get_fd(first_ref);
             if fd <= 0 {
                 return false;
             }
@@ -971,13 +1121,14 @@ impl BonjourReg {
 impl Drop for BonjourReg {
     fn drop(&mut self) {
         unsafe {
-            if !self.raop_ref.is_null() {
-                (self.dealloc)(self.raop_ref);
-                self.raop_ref = std::ptr::null_mut();
+            for r in self.service_refs.drain(..) {
+                if !r.is_null() {
+                    (self.dealloc)(r);
+                }
             }
-            if !self.airplay_ref.is_null() {
-                (self.dealloc)(self.airplay_ref);
-                self.airplay_ref = std::ptr::null_mut();
+            if !self.record_conn.is_null() {
+                (self.dealloc)(self.record_conn);
+                self.record_conn = std::ptr::null_mut();
             }
             let _ = FreeLibrary(self.module);
         }
@@ -1882,7 +2033,7 @@ impl DirectShairplayHost {
                                 });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
+                            thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => {
                             thread::sleep(Duration::from_millis(30));

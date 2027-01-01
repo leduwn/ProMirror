@@ -19,8 +19,10 @@ const COMPOSE_GUARD: i64 = 3 * MS / 2;
 /// Spacing used when the display timing is unknown.
 const FALLBACK_SPACING: i64 = 6 * MS;
 /// A frame this old is skipped if a newer one is waiting.
-const STALE: i64 = 30 * MS;
-const CAPACITY: usize = 2;
+const STALE: i64 = 45 * MS;
+/// Holds up to 3 frames so short 2-3 frame Wi-Fi micro-bursts pace smoothly across consecutive
+/// refreshes instead of dropping frames and causing visible hitches.
+const CAPACITY: usize = 3;
 const CATCH_UP_MIN: i64 = 300 * MS;
 const CATCH_UP_MAX: i64 = 2_000 * MS;
 

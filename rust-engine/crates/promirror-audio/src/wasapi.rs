@@ -37,8 +37,10 @@ pub const BRIDGE_SOURCE: u32 = 1;
 const USB_SOURCES: std::ops::Range<u32> = 10_000..20_000;
 
 /// Lateness to allow for before any has been measured (`startup`) vs steady-state calm floor.
-const WIFI_STARTUP_JITTER_MS: f64 = 14.0;
-const WIFI_STEADY_JITTER_MS: f64 = 8.0;
+/// Typical home 5 GHz Wi-Fi has 8-15 ms natural RTT jitter with occasional 25-35 ms spikes, so
+/// a 16 ms steady floor keeps audio crackle-free while remaining imperceptible (< 45 ms lip-sync).
+const WIFI_STARTUP_JITTER_MS: f64 = 22.0;
+const WIFI_STEADY_JITTER_MS: f64 = 16.0;
 const USB_STARTUP_JITTER_MS: f64 = 3.5;
 const USB_STEADY_JITTER_MS: f64 = 2.0;
 /// A source that has sent nothing for this long no longer competes for the output.

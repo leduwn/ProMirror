@@ -238,7 +238,7 @@ impl AirPlayMirrorHost {
                                 });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
+                            thread::sleep(Duration::from_millis(1));
                         }
                         Err(_) => {
                             thread::sleep(Duration::from_millis(20));

@@ -462,11 +462,11 @@ pub(crate) fn active_lan_ipv4s_and_macs() -> Vec<(Ipv4Addr, [u8; 6])> {
     out
 }
 
-/// Returns ALL active IPv4 addresses on operational Ethernet/Wi-Fi/Hotspot adapters suitable
-/// for AirPlay mDNS advertising (excluding loopback `127.*`, unspecified `0.0.0.0`, and APIPA
-/// `169.254.*`). Gatewayed LAN/Wi-Fi adapters come first, followed by Windows Mobile Hotspot
-/// (`192.168.137.*`) and other private subnets.
-pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
+/// Returns ALL active `(if_index, ipv4)` pairs on operational Ethernet/Wi-Fi/Hotspot adapters
+/// suitable for AirPlay mDNS/Bonjour advertising (excluding loopback `127.*`, unspecified `0.0.0.0`,
+/// APIPA `169.254.*`, VPN/Tailscale, WSL/Hyper-V, and Bluetooth virtual NICs).
+/// Gatewayed LAN/Wi-Fi adapters come first, followed by Windows Mobile Hotspot (`192.168.137.*`).
+pub(crate) fn all_advertise_nics() -> Vec<(u32, Ipv4Addr)> {
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     let mut buf_len = 16 * 1024u32;
@@ -493,6 +493,34 @@ pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
             while !cur.is_null() {
                 let a = &*cur;
                 if a.OperStatus == IfOperStatusUp && (a.IfType == 6 || a.IfType == 71) {
+                    let if_index = a.Anonymous1.Anonymous.IfIndex;
+                    // Skip virtual adapters (Hyper-V/WSL/Tailscale/VMware/VirtualBox) even if IfType==6.
+                    let friendly = if !a.FriendlyName.is_null() {
+                        a.FriendlyName.to_string().unwrap_or_default().to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    let desc = if !a.Description.is_null() {
+                        a.Description.to_string().unwrap_or_default().to_ascii_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    let is_virtual = friendly.contains("wsl")
+                        || friendly.contains("vethernet")
+                        || friendly.contains("tailscale")
+                        || friendly.contains("bluetooth")
+                        || friendly.contains("zerotier")
+                        || friendly.contains("wireguard")
+                        || desc.contains("hyper-v")
+                        || desc.contains("virtualbox")
+                        || desc.contains("vmware")
+                        || desc.contains("tailscale")
+                        || desc.contains("bluetooth")
+                        || desc.contains("wintun");
+                    if is_virtual {
+                        cur = a.Next;
+                        continue;
+                    }
                     let mut has_gw = false;
                     let mut gw = a.FirstGatewayAddress;
                     while !gw.is_null() {
@@ -515,9 +543,9 @@ pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
                             let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                             if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
                                 if has_gw {
-                                    primary.push(ip);
+                                    primary.push((if_index, ip));
                                 } else if ip.is_private() {
-                                    secondary.push(ip);
+                                    secondary.push((if_index, ip));
                                 }
                             }
                         }
@@ -529,13 +557,19 @@ pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
         }
     }
     primary.extend(secondary);
-    let mut dedup = Vec::with_capacity(primary.len());
-    for ip in primary {
-        if !dedup.contains(&ip) {
-            dedup.push(ip);
+    let mut dedup: Vec<(u32, Ipv4Addr)> = Vec::with_capacity(primary.len());
+    for entry in primary {
+        if !dedup.iter().any(|(_, ip)| *ip == entry.1) {
+            dedup.push(entry);
         }
     }
     dedup
+}
+
+/// Returns ALL active IPv4 addresses on operational Ethernet/Wi-Fi/Hotspot adapters suitable
+/// for AirPlay mDNS advertising.
+pub(crate) fn all_advertise_ipv4s() -> Vec<Ipv4Addr> {
+    all_advertise_nics().into_iter().map(|(_, ip)| ip).collect()
 }
 
 pub(crate) unsafe fn disable_udp_connreset(s: SOCKET) {
