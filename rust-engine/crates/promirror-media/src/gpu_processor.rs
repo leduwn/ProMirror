@@ -34,24 +34,28 @@ pub struct PreparedSurface {
 
 const SHADER_SRC: &str = include_str!("../../../shaders/nv12_to_bgra_bt709.hlsl");
 
-/// Real-time GPU color grading parameters applied identically to Preview & Virtual Camera.
+/// Real-time GPU color grading parameters applied identically to Output, Preview & Virtual Camera.
+/// Matches the original ApowerMirror (`WXMedia.dll`) multiplicative Brightness -> Saturation -> Contrast
+/// pipeline plus `FrameColor` (`J420` Standard vs `I420` Vivid range).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ColorGrading {
-    pub brightness: f32, // -0.5..+0.5 (0.0 = default)
-    pub contrast: f32,   // 0.5..1.5   (1.0 = default)
-    pub saturation: f32, // 0.0..2.0   (1.0 = default)
-    pub warmth: f32,     // -50..+50   (0.0 = default, negative=cool, positive=warm)
-    pub sharpness: f32,  // 0.0..1.0   (0.12 = subtle default, 0.22 = PUBG)
+    pub brightness: f32,   // 0.0..2.0   (1.0 = neutral, multiplicative — pure black stays #000000)
+    pub contrast: f32,     // 0.0..2.0   (1.0 = neutral)
+    pub saturation: f32,   // 0.0..2.0   (1.0 = neutral)
+    pub warmth: f32,       // -50..+50   (0.0 = neutral, negative=cool, positive=warm)
+    pub sharpness: f32,    // 0.0..1.0   (0.18 = subtle default, 0.24 = PUBG)
+    pub vivid_range: bool, // true = FrameColor=0 ("Rực rỡ"), false = FrameColor=1 ("Tiêu chuẩn")
 }
 
 impl Default for ColorGrading {
     fn default() -> Self {
         Self {
-            brightness: 0.0,
+            brightness: 1.0,
             contrast: 1.0,
             saturation: 1.0,
             warmth: 0.0,
             sharpness: 0.18,
+            vivid_range: false,
         }
     }
 }
@@ -69,7 +73,8 @@ struct ShaderParams {
     saturation: f32,
     warmth: f32,
     sharpness: f32,
-    _pad0: [f32; 3],
+    vivid_range: i32,
+    _pad0: [f32; 2],
 }
 
 struct Nv12GpuCache {
@@ -335,7 +340,8 @@ impl GpuNv12Processor {
             saturation: cg.saturation,
             warmth: cg.warmth,
             sharpness: cg.sharpness,
-            _pad0: [0.0; 3],
+            vivid_range: if cg.vivid_range { 1 } else { 0 },
+            _pad0: [0.0; 2],
         };
 
         let _gate = self.gate.enter();
@@ -548,6 +554,7 @@ mod tests {
 
     #[test]
     fn gpu_nv12_processor_and_vcam_exporter_initialize_on_d3d11() {
+        assert_eq!(size_of::<ShaderParams>() % 16, 0);
         let d3d = crate::d3d11_ctx::D3d11Context::new()
             .expect("D3d11Context::new failed");
         let _proc = GpuNv12Processor::new(d3d.device.clone(), d3d.context.clone())

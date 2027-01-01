@@ -1,11 +1,16 @@
 // Universal NV12 (R8_UNORM + R8G8_UNORM) -> BGRA8 BT.709 Pixel & Vertex Shader
-// High-precision scale-adaptive filtering for razor-sharp OBS / TikTok LIVE Studio capture:
-// - Downscaling (> 1.02x): 4x4 Separable Lanczos-2 across exact screen-space pixel footprint
-//   (ddx/ddy) with local 2x2 min/max Anti-Ringing (zero halos, crisp text & game HUD).
-// - 1:1 Native (0.98..1.02x): exact 1:1 luma sample with zero resampling distortion.
-// - Upscaling (< 0.98x): 5-tap Catmull-Rom Bicubic reconstruction.
-// - Accurate H.264 / MPEG-2 Left NV12 chroma siting (-0.5 luma texel U) for sharp colored text.
-// - AMD FidelityFX-style Contrast Adaptive Sharpening (CAS) in screen space.
+// Fast 6-tap scale-adaptive pipeline (5 Y + 1 UV — 4x lower iGPU bandwidth than 24-tap 4x4)
+// + Authentic ApowerMirror (WXMedia.dll) GPU Color Grading:
+// - Downscaling (> 1.02x): 5-tap hardware-bilinear area filter + zero-extra-tap CAS.
+// - 1:1 Native (0.98..1.02x): exact 1:1 sample (only 2 total taps when sharpness == 0).
+// - Upscaling (< 0.98x): 5-tap Catmull-Rom Bicubic + zero-extra-tap CAS.
+// - H.264 / MPEG-2 Left 4:2:0 chroma siting (-0.5 luma texel U), 1-tap when scale <= 2.0
+//   (since NV12 UV is already half-res, 1-tap is both faster and sharper for colored UI text).
+// - Authentic WXMedia.dll color math:
+//   * FrameColor=0 ("Rực rỡ" / vivid_range=1) uses WXAirplaySetShowJ420(0) Limited-range
+//     expansion on iPhone J420 full-range for rich gaming contrast at ZERO extra GPU cost.
+//   * FrameColor=1 ("Tiêu chuẩn" / vivid_range=0) uses exact J420 Full-Range 1:1 color.
+//   * Multiplicative Brightness (1.0 = neutral, pure black #000000 untouched) -> Saturation -> Contrast.
 
 cbuffer Params : register(b0) {
     float2 uv_scale;     // aperture crop ratio: (visible_w / tex_w, visible_h / tex_h)
@@ -13,12 +18,13 @@ cbuffer Params : register(b0) {
     int    full_range;   // 0=Limited (16..235), 1=Full (0..255 iPhone native)
     float2 dst_scale;    // aspect-ratio fit scale in NDC (<= 1.0)
     float2 tex_size;     // (tex_w, tex_h) in pixels for exact texel steps
-    float  brightness;   // signed offset (-0.5..+0.5, 0 = default, +0.04 = PUBG)
-    float  contrast;     // scale (0.5..1.5, 1.0 = default, 1.08 = PUBG)
-    float  saturation;   // scale (0.0..2.0, 1.0 = default, 1.17 = PUBG)
-    float  warmth;       // signed temperature (-50..+50, -3 = PUBG cool, +18 = EyeCare warm)
-    float  sharpness;    // CAS micro-sharpening strength (0.0..1.0, 0.18 = default, 0.24 = PUBG)
-    float3 _pad0;
+    float  brightness;   // multiplicative scale (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
+    float  contrast;     // scale around 0.5 (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
+    float  saturation;   // perceptual BT.709 scale (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
+    float  warmth;       // signed temperature (-50..+50, 0 = neutral)
+    float  sharpness;    // CAS micro-sharpening strength (0.0..1.0)
+    int    vivid_range;  // 1 = FrameColor=0 ("Rực rỡ" / I420 punch), 0 = FrameColor=1 ("Tiêu chuẩn" / J420)
+    float2 _pad0;
 };
 
 struct VsOut {
@@ -62,7 +68,15 @@ Texture2D<float2> texUV : register(t1);
 SamplerState      sampLinear : register(s0);
 
 // Fast 5-tap Catmull-Rom Bicubic filter (used when upscaling < 0.98x).
-float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
+// Outputs local neighborhood (y_min, y_max, y_avg) so CAS costs 0 extra texture fetches.
+float sample_y_catmull_rom(
+    float2 uv,
+    float2 size,
+    float2 max_uv,
+    out float y_min,
+    out float y_max,
+    out float y_avg
+) {
     float2 inv_size = 1.0 / max(size, float2(1.0, 1.0));
     float2 sample_pos = uv * size;
     float2 tc1 = floor(sample_pos - 0.5) + 0.5;
@@ -94,58 +108,36 @@ float sample_y_catmull_rom(float2 uv, float2 size, float2 max_uv) {
 
     float total_w = cw0 + cw1 + cw2 + cw3 + cw4;
     float res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(total_w, 0.0001);
-    float lo = min(min(s0, s1), min(min(s2, s3), s4));
-    float hi = max(max(s0, s1), max(max(s2, s3), s4));
-    return lerp(res, clamp(res, lo, hi), 0.80);
+    y_min = min(min(s0, s1), min(min(s2, s3), s4));
+    y_max = max(max(s0, s1), max(max(s2, s3), s4));
+    y_avg = 0.25 * (s0 + s1 + s3 + s4);
+    return lerp(res, clamp(res, y_min, y_max), 0.80);
 }
 
-// Separable 4x4 Lanczos-2 downscaler in screen-space (rotation-invariant via ddx/ddy)
-// with local 2x2 min/max Anti-Ringing (matches OBS Lanczos / mpv crispness without halos).
-float sample_y_lanczos2_ar(float2 uv, float2 du, float2 dv, float2 max_uv) {
-    // Prefilter-compensated symmetric Lanczos-2 taps at {-1.25, -0.40, +0.40, +1.25} dst pixels:
-    // lanczos2(0.40) = +0.706980, lanczos2(1.25) = -0.081062.
-    static const float offs[4] = { -1.25, -0.40, 0.40, 1.25 };
-    static const float wts[4]  = { -0.081062, 0.706980, 0.706980, -0.081062 };
+// Fast 5-tap hardware-bilinear screen-space downscaler (rotation-invariant via ddx/ddy).
+// Each hardware linear tap integrates 2x2 source texels, covering the full pixel footprint
+// in 5 taps instead of 16 (4x lower Intel iGPU bandwidth) and supplying exact CAS neighbors
+// at 0 extra texture fetches.
+float sample_y_downscale_5tap(
+    float2 uv,
+    float2 du,
+    float2 dv,
+    float2 max_uv,
+    out float y_min,
+    out float y_max,
+    out float y_avg
+) {
+    float c  = texY.SampleLevel(sampLinear, uv, 0.0);
+    float n0 = texY.SampleLevel(sampLinear, clamp(uv - 0.5 * dv, float2(0.0, 0.0), max_uv), 0.0);
+    float n1 = texY.SampleLevel(sampLinear, clamp(uv + 0.5 * dv, float2(0.0, 0.0), max_uv), 0.0);
+    float n2 = texY.SampleLevel(sampLinear, clamp(uv - 0.5 * du, float2(0.0, 0.0), max_uv), 0.0);
+    float n3 = texY.SampleLevel(sampLinear, clamp(uv + 0.5 * du, float2(0.0, 0.0), max_uv), 0.0);
 
-    float sum = 0.0;
-    float wsum = 0.0;
-    float lo = 1.0;
-    float hi = 0.0;
-
-    [unroll]
-    for (int j = 0; j < 4; ++j) {
-        float2 row_uv = uv + dv * offs[j];
-        float wy = wts[j];
-        [unroll]
-        for (int k = 0; k < 4; ++k) {
-            float2 p = clamp(row_uv + du * offs[k], float2(0.0, 0.0), max_uv);
-            float s = texY.SampleLevel(sampLinear, p, 0.0);
-            float w = wy * wts[k];
-            sum += s * w;
-            wsum += w;
-            if ((j == 1 || j == 2) && (k == 1 || k == 2)) {
-                lo = min(lo, s);
-                hi = max(hi, s);
-            }
-        }
-    }
-
-    float res = sum / max(wsum, 0.0001);
-    return lerp(res, clamp(res, lo, hi), 0.85);
-}
-
-// Crisp 2x2 bilinear chroma integration for downscaling without washing out colored UI text.
-float2 sample_uv_downscale(float2 uv, float2 du, float2 dv, float2 max_uv) {
-    float2 p0 = clamp(uv + du *  0.25 + dv *  0.25, float2(0.0, 0.0), max_uv);
-    float2 p1 = clamp(uv + du * -0.25 + dv *  0.25, float2(0.0, 0.0), max_uv);
-    float2 p2 = clamp(uv + du * -0.25 + dv * -0.25, float2(0.0, 0.0), max_uv);
-    float2 p3 = clamp(uv + du *  0.25 + dv * -0.25, float2(0.0, 0.0), max_uv);
-    return 0.25 * (
-        texUV.SampleLevel(sampLinear, p0, 0.0) +
-        texUV.SampleLevel(sampLinear, p1, 0.0) +
-        texUV.SampleLevel(sampLinear, p2, 0.0) +
-        texUV.SampleLevel(sampLinear, p3, 0.0)
-    );
+    y_min = min(c, min(min(n0, n1), min(n2, n3)));
+    y_max = max(c, max(max(n0, n1), max(n2, n3)));
+    y_avg = 0.25 * (n0 + n1 + n2 + n3);
+    // Crisp center-weighted tent (0.44 + 4*0.14 = 1.0): alias-free without soft box blur.
+    return 0.44 * c + 0.14 * (n0 + n1 + n2 + n3);
 }
 
 float4 ps_main(VsOut i) : SV_Target {
@@ -163,43 +155,65 @@ float4 ps_main(VsOut i) : SV_Target {
     // H.264 / MPEG-2 4:2:0 Left chroma siting correction (-0.5 luma texel horizontally).
     float2 clamped_c = clamp(i.uv - float2(0.5 * inv_size.x, 0.0), float2(0.0, 0.0), max_uv_c);
 
-    float  y;
-    float2 uv;
+    float y;
+    float y_min;
+    float y_max;
+    float y_avg;
+    bool  has_cas_neighbors = true;
 
     if (scale > 1.02) {
-        // Downscaling (e.g. 2560x1184 -> 1080p/720p): 4x4 Lanczos-2 + Anti-Ringing.
-        y  = sample_y_lanczos2_ar(clamped_y, du, dv, max_uv_y);
-        uv = sample_uv_downscale(clamped_c, du, dv, max_uv_c);
+        // Downscaling (e.g. 2560x1184 -> 1080p/borderless): 5-tap bilinear area + 0-extra-tap CAS.
+        y = sample_y_downscale_5tap(clamped_y, du, dv, max_uv_y, y_min, y_max, y_avg);
     } else if (scale < 0.98) {
-        // Upscaling (e.g. 1080p -> 2K/4K monitor): sharp 5-tap Catmull-Rom bicubic luma.
-        y  = sample_y_catmull_rom(clamped_y, tex_size, max_uv_y);
-        uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
+        // Upscaling (e.g. 1080p -> 2K/4K monitor): sharp 5-tap Catmull-Rom + 0-extra-tap CAS.
+        y = sample_y_catmull_rom(clamped_y, tex_size, max_uv_y, y_min, y_max, y_avg);
     } else {
-        // Native 1:1 pixel mapping: exact direct sample with zero resampling distortion.
-        y  = texY.SampleLevel(sampLinear, clamped_y, 0.0);
+        // Native 1:1 pixel mapping: exact direct sample (only 2 total taps when sharpness == 0).
+        y = texY.SampleLevel(sampLinear, clamped_y, 0.0);
+        has_cas_neighbors = false;
+        y_min = y;
+        y_max = y;
+        y_avg = y;
+    }
+
+    // NV12 chroma is already half-resolution (e.g. 1280x592 for 2560x1184):
+    // for scale <= 2.0, 1 single hardware bilinear tap is BOTH faster AND sharper than 4-tap!
+    // Only apply 2-tap diagonal averaging when heavily downscaling > 2.0x (small thumbnails).
+    float2 uv;
+    if (scale > 2.0) {
+        float2 p0 = clamp(clamped_c - 0.25 * (du + dv), float2(0.0, 0.0), max_uv_c);
+        float2 p1 = clamp(clamped_c + 0.25 * (du + dv), float2(0.0, 0.0), max_uv_c);
+        uv = 0.5 * (
+            texUV.SampleLevel(sampLinear, p0, 0.0) +
+            texUV.SampleLevel(sampLinear, p1, 0.0)
+        );
+    } else {
         uv = texUV.SampleLevel(sampLinear, clamped_c, 0.0);
     }
 
-    // Contrast Adaptive Sharpening (CAS) in screen-space: sharpens medium-contrast detail
-    // while strictly clamping to local neighborhood bounds so thin text never rings.
+    // Contrast Adaptive Sharpening (CAS): 0 extra texture fetches on downscale/upscale paths,
+    // strictly clamped to local [y_min, y_max] so thin game HUD text never rings.
     if (sharpness > 0.001) {
-        float2 step_u = (scale > 1.02) ? du : float2(inv_size.x, 0.0);
-        float2 step_v = (scale > 1.02) ? dv : float2(0.0, inv_size.y);
-        float n0 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_v, float2(0.0, 0.0), max_uv_y), 0.0);
-        float n1 = texY.SampleLevel(sampLinear, clamp(clamped_y + step_v, float2(0.0, 0.0), max_uv_y), 0.0);
-        float n2 = texY.SampleLevel(sampLinear, clamp(clamped_y - step_u, float2(0.0, 0.0), max_uv_y), 0.0);
-        float n3 = texY.SampleLevel(sampLinear, clamp(clamped_y + step_u, float2(0.0, 0.0), max_uv_y), 0.0);
-        float y_min = min(min(n0, n1), min(min(n2, n3), y));
-        float y_max = max(max(n0, n1), max(max(n2, n3), y));
-        float y_avg = 0.25 * (n0 + n1 + n2 + n3);
-        float local_contrast = y_max - y_min;
-        float adaptive = saturate(1.0 - local_contrast * 0.65);
-        float strength = ((scale > 1.02) ? (sharpness * 0.78) : sharpness) * adaptive;
+        if (!has_cas_neighbors) {
+            float n0 = texY.SampleLevel(sampLinear, clamp(clamped_y - float2(0.0, inv_size.y), float2(0.0, 0.0), max_uv_y), 0.0);
+            float n1 = texY.SampleLevel(sampLinear, clamp(clamped_y + float2(0.0, inv_size.y), float2(0.0, 0.0), max_uv_y), 0.0);
+            float n2 = texY.SampleLevel(sampLinear, clamp(clamped_y - float2(inv_size.x, 0.0), float2(0.0, 0.0), max_uv_y), 0.0);
+            float n3 = texY.SampleLevel(sampLinear, clamp(clamped_y + float2(inv_size.x, 0.0), float2(0.0, 0.0), max_uv_y), 0.0);
+            y_min = min(min(n0, n1), min(min(n2, n3), y));
+            y_max = max(max(n0, n1), max(max(n2, n3), y));
+            y_avg = 0.25 * (n0 + n1 + n2 + n3);
+        }
+        float adaptive = saturate(1.0 - (y_max - y_min) * 0.65);
+        float strength = ((scale > 1.02) ? (sharpness * 0.90) : sharpness) * adaptive;
         y = clamp(y + (y - y_avg) * strength, y_min, y_max);
     }
 
+    // Authentic ApowerMirror FrameColor (WXAirplaySetShowJ420):
+    // - vivid_range=1 (FrameColor=0 "Rực rỡ"): Limited-range expansion on iPhone J420 full-range
+    //   delivers rich blacks & punchy highlights at ZERO extra shader cost.
+    // - vivid_range=0 (FrameColor=1 "Tiêu chuẩn"): Exact J420 full-range 1:1 color.
     float Y, Cb, Cr;
-    if (full_range != 0) {
+    if (full_range != 0 && vivid_range == 0) {
         // ITU-R BT.709 Full Range [0..1] (iPhone native VUI full_range=1)
         Y  = y;
         Cb = uv.x - 0.5;
@@ -218,17 +232,21 @@ float4 ps_main(VsOut i) : SV_Target {
         Y + 1.8556 * Cb
     ));
 
-    // Real-time GPU Color Grading (identical broadcast math on Output Window, Preview & VCam):
-    // 1. Brightness & contrast (clamped before saturation to prevent highlight hue clipping).
-    if (abs(brightness) > 0.0005 || abs(contrast - 1.0) > 0.0005) {
-        rgb = saturate((rgb - 0.5) * contrast + 0.5 + brightness);
+    // Authentic ApowerMirror (WXMedia.dll) Color Grading pipeline:
+    // 1. Multiplicative Brightness (1.0 = neutral): keeps pure black #000000 completely untouched!
+    if (abs(brightness - 1.0) > 0.0005) {
+        rgb = saturate(rgb * brightness);
     }
-    // 2. BT.709 perceptual saturation.
+    // 2. Perceptual BT.709 Saturation BEFORE Contrast (exact WXMedia.dll order).
     if (abs(saturation - 1.0) > 0.0005) {
         float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
         rgb = saturate(lerp(float3(luma, luma, luma), rgb, saturation));
     }
-    // 3. Multiplicative white-balance warmth (keeps pure black #000000 untouched, zero muddy lift).
+    // 3. Contrast around 0.5 AFTER Saturation (exact WXMedia.dll LerpFunc(0.5, resSat, Contrast)).
+    if (abs(contrast - 1.0) > 0.0005) {
+        rgb = saturate(lerp(float3(0.5, 0.5, 0.5), rgb, contrast));
+    }
+    // 4. Multiplicative white-balance Warmth (keeps pure black #000000 untouched).
     if (abs(warmth) > 0.05) {
         float w = warmth / 100.0;
         rgb = saturate(rgb * float3(1.0 + w * 0.22, 1.0 + w * 0.04, 1.0 - w * 0.24));

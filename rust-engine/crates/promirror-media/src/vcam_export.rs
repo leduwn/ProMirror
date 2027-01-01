@@ -38,7 +38,7 @@ struct ExportParams {
     saturation: f32,
     warmth: f32,
     sharpness: f32,
-    _pad0: f32,
+    vivid_range: i32,
 }
 
 /// Double-buffered ping-pong staging pair so `Map(READ)` reads frame N-1 while GPU
@@ -246,7 +246,7 @@ impl GpuVcamExporter {
             saturation: cg.saturation,
             warmth: cg.warmth,
             sharpness: cg.sharpness,
-            _pad0: 0.0,
+            vivid_range: if cg.vivid_range { 1 } else { 0 },
         };
 
         unsafe {

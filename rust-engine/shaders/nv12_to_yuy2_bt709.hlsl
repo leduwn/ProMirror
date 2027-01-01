@@ -9,12 +9,12 @@ cbuffer ExportParams : register(b0) {
     float2 dst_scale;   // aspect-ratio fit scale in output NDC (<= 1.0)
     float2 out_size;    // (out_w, out_h) in pixels
     float2 tex_size;    // (tex_w, tex_h) in pixels for Catmull-Rom texel steps
-    float  brightness;  // signed offset (-0.5..+0.5)
-    float  contrast;    // scale (0.5..1.5, 1.0 = neutral)
-    float  saturation;  // scale (0.0..2.0, 1.0 = neutral)
+    float  brightness;  // multiplicative scale (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
+    float  contrast;    // scale around 0.5 (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
+    float  saturation;  // perceptual BT.709 scale (0.0..2.0, 1.0 = neutral, WXMedia.dll exact)
     float  warmth;      // signed temperature (-50..+50)
     float  sharpness;   // CAS sharpening strength (0.0..1.0)
-    float  _pad0;
+    int    vivid_range; // 1 = FrameColor=0 ("Rực rỡ"), 0 = FrameColor=1 ("Tiêu chuẩn")
 };
 
 Texture2D<float>  tex_y  : register(t0); // R8_UNORM
@@ -125,12 +125,12 @@ float2 sample_uv_sited(float2 uv) {
 }
 
 void grade_yuv_bt709(inout float y_in, inout float2 uv_in) {
-    if (abs(brightness) <= 0.0005 && abs(contrast - 1.0) <= 0.0005 &&
+    if (vivid_range == 0 && abs(brightness - 1.0) <= 0.0005 && abs(contrast - 1.0) <= 0.0005 &&
         abs(saturation - 1.0) <= 0.0005 && abs(warmth) <= 0.05) {
         return;
     }
     float Y, Cb, Cr;
-    if (full_range != 0) {
+    if (full_range != 0 && vivid_range == 0) {
         Y  = y_in;
         Cb = uv_in.x - 0.5;
         Cr = uv_in.y - 0.5;
@@ -145,13 +145,16 @@ void grade_yuv_bt709(inout float y_in, inout float2 uv_in) {
         Y - 0.187324 * Cb - 0.468124 * Cr,
         Y + 1.8556 * Cb
     ));
-    // Identical broadcast Color Grading formula as Output Window (`nv12_to_bgra_bt709.hlsl`).
-    if (abs(brightness) > 0.0005 || abs(contrast - 1.0) > 0.0005) {
-        rgb = saturate((rgb - 0.5) * contrast + 0.5 + brightness);
+    // Authentic ApowerMirror (WXMedia.dll) Color Grading: identical to Output Window & Preview.
+    if (abs(brightness - 1.0) > 0.0005) {
+        rgb = saturate(rgb * brightness);
     }
     if (abs(saturation - 1.0) > 0.0005) {
         float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
         rgb = saturate(lerp(float3(luma, luma, luma), rgb, saturation));
+    }
+    if (abs(contrast - 1.0) > 0.0005) {
+        rgb = saturate(lerp(float3(0.5, 0.5, 0.5), rgb, contrast));
     }
     if (abs(warmth) > 0.05) {
         float w = warmth / 100.0;

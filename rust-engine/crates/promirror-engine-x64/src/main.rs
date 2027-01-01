@@ -375,11 +375,12 @@ fn main() {
             ctrl.audio_volume_bits.load(Ordering::Relaxed),
         ));
         let cg = ColorGrading {
-            brightness: (ctrl.color_brightness.load(Ordering::Relaxed).clamp(-50, 50) as f32) / 100.0,
+            brightness: ((ctrl.color_brightness.load(Ordering::Relaxed).clamp(-50, 50) + 50) as f32) / 50.0,
             contrast: (ctrl.color_contrast.load(Ordering::Relaxed).clamp(50, 150) as f32) / 100.0,
             saturation: (ctrl.color_saturation.load(Ordering::Relaxed).clamp(0, 200) as f32) / 100.0,
             warmth: ctrl.color_warmth.load(Ordering::Relaxed).clamp(-50, 50) as f32,
             sharpness: (ctrl.color_sharpness.load(Ordering::Relaxed).clamp(0, 100) as f32) / 100.0,
+            vivid_range: false,
         };
         processor.set_color_grading(cg);
         vcam_exporter.set_color_grading(cg);

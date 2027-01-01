@@ -560,12 +560,16 @@ fn run_client_session(
                 break;
             }
         }
-        let capture_qpc = qpc_now();
-        last_packet.store(capture_qpc, Ordering::Relaxed);
-
         let payload_size =
             u32::from_le_bytes([hdr_buf[0], hdr_buf[1], hdr_buf[2], hdr_buf[3]]) as usize;
         let payload_type = u16::from_le_bytes([hdr_buf[4], hdr_buf[5]]);
+        let ntp = u64::from_le_bytes([
+            hdr_buf[8], hdr_buf[9], hdr_buf[10], hdr_buf[11], hdr_buf[12], hdr_buf[13], hdr_buf[14],
+            hdr_buf[15],
+        ]);
+        let pts_us = (((ntp >> 32).wrapping_mul(1_000_000))
+            .wrapping_add(((ntp & 0xFFFF_FFFF).wrapping_mul(1_000_000)) >> 32))
+            as i64;
 
         if payload_size > MAX_MIRROR_PAYLOAD {
             tracing::warn!(session_id, payload_size, payload_type, "invalid mirror payload size");
@@ -580,6 +584,10 @@ fn run_client_session(
                 break;
             }
         }
+        // Stamp capture_qpc AFTER the full TCP payload has arrived so `c2d_ms` measures local
+        // decrypt + decode latency while Wi-Fi TCP stalls are accurately reported in `net_max`.
+        let capture_qpc = qpc_now();
+        last_packet.store(capture_qpc, Ordering::Relaxed);
 
         match payload_type {
             // 1 = Unencrypted AVCDecoderConfigurationRecord (SPS+PPS)
@@ -669,7 +677,7 @@ fn run_client_session(
                     );
                 }
 
-                video_stream.push_packet(KIND_H264_AU, flags, capture_qpc, pkt_bytes);
+                video_stream.push_packet_with_pts(KIND_H264_AU, flags, capture_qpc, pts_us, pkt_bytes);
                 if is_idr {
                     discontinuity = false;
                 }

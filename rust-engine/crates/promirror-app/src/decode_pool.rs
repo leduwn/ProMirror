@@ -211,10 +211,33 @@ pub struct DirectVideoStream {
 impl DirectVideoStream {
     /// Queues an Annex-B access unit, parameter sets, or stream reset.
     pub fn push_packet(&mut self, kind: u32, flags: u32, capture_qpc: i64, data: Vec<u8>) {
+        self.push_packet_with_pts(kind, flags, capture_qpc, 0, data);
+    }
+
+    /// Queues a packet and, when `pts_us > 0`, records real network transit jitter for `net_max`.
+    pub fn push_packet_with_pts(
+        &mut self,
+        kind: u32,
+        flags: u32,
+        capture_qpc: i64,
+        pts_us: i64,
+        data: Vec<u8>,
+    ) {
         if let Some(worker) = self.worker.as_mut() {
             if kind == KIND_STREAM_RESET {
                 worker.needs_idr = true;
                 return;
+            }
+            if kind == KIND_H264_AU && pts_us > 0 {
+                let arrival_ms = qpc_to_ns(capture_qpc) as f64 / 1e6;
+                worker
+                    .health
+                    .note_delay(worker.trend.record(arrival_ms, pts_us as f64 / 1e3));
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    worker
+                        .arrival
+                        .record(self.stream_id, capture_qpc, pts_us, data.len() as u32);
+                }
             }
             worker.push(kind, flags, capture_qpc, data);
         }

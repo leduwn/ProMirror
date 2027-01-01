@@ -307,16 +307,15 @@ impl AppConfig {
         }
     }
 
+    /// Exact original ApowerMirror (`WXMedia.dll`) slider mapping:
+    /// - `slider / 50.0` maps `0..=100` (neutral `50`) to `0.0..=2.0` (neutral `1.0`) for
+    ///   multiplicative Brightness, Saturation, and Contrast.
+    /// - `vivid_color` (`FrameColor=0` "Rực rỡ") switches iPhone Full-Range (`J420`) to
+    ///   Limited-Range (`I420`) BT.709 punch just like `WXAirplaySetShowJ420(0)` at 0 GPU cost.
     pub fn color_grading(&self) -> ColorGrading {
-        let mut brightness = ((self.light_value - 50).clamp(-50, 50) as f32) / 100.0;
-        let mut contrast = ((100 + (self.contrast_value - 50)).clamp(50, 150) as f32) / 100.0;
-        let mut saturation = ((100 + (self.saturation_value - 50) * 2).clamp(0, 200) as f32) / 100.0;
-        if self.vivid_color {
-            // "Rực rỡ" (Vivid): crisp broadcast punch applied identically on Output, Preview & VCam.
-            brightness = (brightness + 0.01).clamp(-0.5, 0.5);
-            contrast = (contrast * 1.07).clamp(0.5, 1.65);
-            saturation = (saturation * 1.16).clamp(0.0, 2.2);
-        }
+        let brightness = (self.light_value.clamp(0, 100) as f32) / 50.0;
+        let contrast = (self.contrast_value.clamp(0, 100) as f32) / 50.0;
+        let saturation = (self.saturation_value.clamp(0, 100) as f32) / 50.0;
         let warmth = self.warmth_value.clamp(-50, 50) as f32;
         let sharpness = (self.sharpness_value.clamp(0, 100) as f32) / 100.0;
         ColorGrading {
@@ -325,6 +324,7 @@ impl AppConfig {
             saturation,
             warmth,
             sharpness,
+            vivid_range: self.vivid_color,
         }
     }
 }
@@ -338,19 +338,22 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert!(!cfg.vivid_color);
         let std_cg = cfg.color_grading();
-        assert!((std_cg.brightness - 0.0).abs() < 1e-5);
+        assert!((std_cg.brightness - 1.0).abs() < 1e-5);
         assert!((std_cg.contrast - 1.0).abs() < 1e-5);
         assert!((std_cg.saturation - 1.0).abs() < 1e-5);
+        assert!(!std_cg.vivid_range);
 
         cfg.vivid_color = true;
         let vivid_cg = cfg.color_grading();
-        assert!(vivid_cg.contrast > std_cg.contrast + 0.05);
-        assert!(vivid_cg.saturation > std_cg.saturation + 0.10);
+        assert!(vivid_cg.vivid_range);
+        assert!((vivid_cg.brightness - 1.0).abs() < 1e-5);
 
         cfg.vivid_color = false;
         cfg.apply_preset(ColorPreset::PubgMobile);
         let pubg = cfg.color_grading();
-        assert!(pubg.saturation > 1.3);
+        assert!((pubg.brightness - 1.08).abs() < 1e-5);
+        assert!((pubg.contrast - 1.16).abs() < 1e-5);
+        assert!((pubg.saturation - 1.34).abs() < 1e-5);
         assert!(pubg.sharpness > 0.2);
 
         cfg.apply_preset(ColorPreset::EyeCare);
